@@ -310,6 +310,9 @@ int NineChess_AI_AB::alphaBetaPruning(int depth)
     for (std::thread& worker : workers) {
         worker.join();
     }
+    // Lazy SMP 迭代加深阶段结束，复位主线程完成标志：随后的根随机精确打分
+    // （applyExactRootScoring）是正式打分搜索，绝不能被 smpPromptStop 误中止。
+    m_masterDone.store(false);
 
     // 采用完成深度最大的上下文（平局取主线程）。
     size_t bestIndex = 0;
@@ -468,6 +471,10 @@ void NineChess_AI_AB::applyExactRootScoring(SearchContext& ctx)
     if (depth < 1) {
         return;
     }
+    // 进入根随机精确打分前确保 m_masterDone 为 false：此处会并行调用 search 打分组代表，
+    // 若残留 Lazy SMP 的 masterDone=true，smpPromptStop 会把组打分当成无用尾活提前中止，
+    // 导致候选组被大量丢弃、抽签候选集失真。
+    m_masterDone.store(false);
     const bool openingPhase = m_options.randomPlies <= 0
         || m_rootPlyCount < m_options.randomPlies;
     if (!openingPhase && !m_options.randomTieLayer) {

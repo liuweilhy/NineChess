@@ -2,7 +2,7 @@
 // 用途：验证"只影响排序/剪枝、不改变搜索结果"的改动（如根节点 PV 排序、
 // mate distance 剪枝）是否真的降了节点数，而不引入对局噪声。
 // 用法: OrderProbe.exe [rule=2] [depth=10] [positions=6] [warmPlies=20] [seed=1] [lmr=1] [pv=1] [equalRow=-1]
-//       [qstrict=1] [ttshallow=1] [ttFlagFix=1] [pvsFix=1] [smpPromptStop=1]
+//       [qstrict=1] [ttshallow=1] [ttFlagFix=0] [pvsFix=1] [smpPromptStop=1]
 //       OrderProbeHead.exe（同参）= 同一份探测跑 git HEAD 引擎快照，
 //       两个 exe 的输出逐行对照即得节点/耗时差（2026-10 起免 git stash 重建）。
 //       lmr：lateMoveReductions 开关（0=关）；pv：rootPvOrdering 开关（0=关）；
@@ -147,7 +147,7 @@ int main(int argc, char** argv)
     const int equalRow = argc > 8 ? std::atoi(argv[8]) : -1;
     const bool qstrict = argc > 9 ? std::atoi(argv[9]) != 0 : true;
     const bool ttshallow = argc > 10 ? std::atoi(argv[10]) != 0 : true;
-    const bool ttFlagFix = argc > 11 ? std::atoi(argv[11]) != 0 : true;
+    const bool ttFlagFix = argc > 11 ? std::atoi(argv[11]) != 0 : false;
     const bool pvsFix = argc > 12 ? std::atoi(argv[12]) != 0 : true;
     const bool smpPromptStop = argc > 13 ? std::atoi(argv[13]) != 0 : true;
     if (positions <= 0 || depth <= 0) {

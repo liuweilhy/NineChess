@@ -110,6 +110,53 @@ public:
         return engine.search(ctx, depth, alpha, beta, ply);
     }
 
+    static bool masterDone(const Engine& engine)
+    {
+        return engine.m_masterDone.load();
+    }
+
+    static void setMasterDone(Engine& engine, bool value)
+    {
+        engine.m_masterDone.store(value);
+    }
+
+    static void runRootScoring(Engine& engine, Context& ctx)
+    {
+        engine.applyExactRootScoring(ctx);
+    }
+
+    static void runIdOnly(Engine& engine, Context& ctx, int depth)
+    {
+        makeContext(engine, ctx);
+        ctx.iterationAborted = false;
+        ctx.realTrailCount = static_cast<int>(engine.m_realHistoryHashes.size());
+        for (size_t i = 0; i < engine.m_realHistoryHashes.size()
+            && i < ctx.realTrail.size(); ++i) {
+            ctx.realTrail[i] = engine.m_realHistoryHashes[i];
+        }
+        ctx.positionHistory[0] = engine.makePlainHash(ctx);
+        engine.runIterativeDeepening(ctx, depth, true);
+    }
+
+    static bool sameRootSelection(const Context& a, const Context& b)
+    {
+        if (a.bestMove.type != b.bestMove.type
+            || a.bestMove.from != b.bestMove.from
+            || a.bestMove.to != b.bestMove.to
+            || a.rootScores.size() != b.rootScores.size()) {
+            return false;
+        }
+        for (size_t i = 0; i < a.rootScores.size(); ++i) {
+            const Move& am = a.rootScores[i].first;
+            const Move& bm = b.rootScores[i].first;
+            if (am.type != bm.type || am.from != bm.from || am.to != bm.to
+                || a.rootScores[i].second != b.rootScores[i].second) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     // 直接按 probeTransposition 的分片/桶索引读槽位原始打包字段（不改写窗口与统计）。
     static bool inspectTT(const Engine& engine, uint64_t hash,
         int& depthOut, int& valueOut, int& flagOut)
@@ -962,6 +1009,52 @@ void testPvsFix()
 void testSmpPromptStopSmoke()
 {
     std::printf("== G. smpPromptStop 多线程收尾烟雾 ==\n");
+    {
+        // 防回归（2026-12 实测修复）：m_masterDone 在主线程迭代加深结束后若不复位，
+        // 会把随后的 applyExactRootScoring 组打分当成无用尾活中止，导致根分候选只剩 1 个。
+        NineChess openGame;
+        openGame.setRule(0);
+        openGame.start();
+
+        // ① 多线程 alphaBetaPruning 返回后 m_masterDone 必须已复位为 false。
+        Probe::Engine mtEngine;
+        Probe::Engine::SearchOptions mtOpt;
+        mtOpt.threads = 4;
+        mtOpt.randomness = 1;
+        mtOpt.timeLimitMs = 0;
+        mtOpt.dynamicDepth = false;
+        mtOpt.smpPromptStop = true;
+        mtOpt.seed = 42;
+        mtEngine.setOptions(mtOpt);
+        mtEngine.setChess(openGame);
+        mtEngine.alphaBetaPruning(8);
+        check(!Probe::masterDone(mtEngine),
+            "smpPromptStop 多线程搜索结束后 m_masterDone 已复位");
+
+        // ② 单线程确定性下：即使给 applyExactRootScoring 预置脏的 m_masterDone=true，
+        // 也必须与干净状态打出完全相同的 bestMove 和 rootScores 表。
+        Probe::Engine::SearchOptions stOpt = mtOpt;
+        stOpt.threads = 1;
+
+        Probe::Engine e0, e1;
+        stOpt.smpPromptStop = false;
+        e0.setOptions(stOpt);
+        e0.setChess(openGame);
+        Probe::Context c0;
+        Probe::runIdOnly(e0, c0, 6);
+
+        stOpt.smpPromptStop = true;
+        e1.setOptions(stOpt);
+        e1.setChess(openGame);
+        Probe::Context c1;
+        Probe::runIdOnly(e1, c1, 6);
+
+        Probe::setMasterDone(e1, true); // 人为注入脏标志，测 applyExactRootScoring 自防护
+        Probe::runRootScoring(e0, c0);
+        Probe::runRootScoring(e1, c1);
+        check(Probe::sameRootSelection(c0, c1),
+            "预置 m_masterDone=true 不影响 applyExactRootScoring 的根分表与选招");
+    }
     std::mt19937_64 rng(20261231);
     for (uint32_t rule = 0; rule < 4; ++rule) {
         int doneCount = 0;

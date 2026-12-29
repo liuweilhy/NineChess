@@ -171,7 +171,7 @@ public:
                                         // 只合并遍历次数，不改变 minimizer 侧
                                         // "对已拒绝走法做全深复验"的保险语义。
                                         // A/B 开关（VsHeadCode 的 newLmr）。
-        bool ttFlagFix = true;          // 入库 flag 窗口修正（2026-12 固定层数批 B，默认开）：
+        bool ttFlagFix = false;         // 入库 flag 窗口修正（2026-12 固定层数批 B，默认开）：
                                         // true = 以 probeTransposition 收紧后的本轮实际搜索窗口
                                         // 判定 EXACT/UPPER/LOWER；false = 旧行为（用探表前窗口，
                                         // 会把收紧窗口内的 fail-low/high 界值误标为 TT_EXACT）。

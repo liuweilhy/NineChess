@@ -11,14 +11,14 @@
 //                        [newTie=1] [newPv=1] [newHeadRow=0] [var=0] [newLmr=1] [midGap=0]
 //                        [parRoot=1] [repLead=0] [flyBehind=-1] [tieGroups=1]
 //                        [qStrict=1] [ttShallow=1]
-//                        [ttFlagFix=1] [pvsFix=1] [smpPromptStop=1]
+//                        [ttFlagFix=0] [pvsFix=1] [smpPromptStop=1]
 // midGap = 全程层（randomPlies 之后）的近似分随机阈值；0 = 仅精确同分（默认）。
 // parRoot = 根随机层等价组并行（1 = 开）；repLead = 领先时重复惩罚上限（0 = 关）；
 // flyBehind = 飞子方落后时的机动性千分比（-1 = 关）；
 // tieGroups = 全程同分层是否跨等价类抽签（1 = 默认；0 = 只在最优等价组内随机）；
 // qStrict = 静默搜索强制提子不做 stand-pat（候选侧开关，默认 1 = 引擎默认）；
 // ttShallow = 浅层 TT 条目解出排序走法（候选侧开关，默认 1 = 引擎默认）；
-// ttFlagFix / pvsFix / smpPromptStop：候选侧三项搜索修正开关（默认 1 = 引擎默认，HEAD 侧无此开关）。
+// ttFlagFix / pvsFix / smpPromptStop：候选侧三项搜索修正开关（默认跟随引擎默认，HEAD 侧无此开关）。
 // var = 候选侧单变量权重变体（基于 HEAD 表行只改一列；0 = 不改，量 sprint2 引擎差异）：
 //   1 = forkThreat → 180（规则2 由 0 打开）
 //   2 = forkThreat → 80
@@ -301,14 +301,14 @@ int main(int argc, char** argv)
     const bool tieGroups = argc > 18 ? std::atoi(argv[18]) != 0 : true; // 引擎默认开
     const bool qStrict = argc > 19 ? std::atoi(argv[19]) != 0 : true;   // 候选侧开关，默认引擎默认
     const bool ttShallow = argc > 20 ? std::atoi(argv[20]) != 0 : true; // 候选侧开关，默认引擎默认
-    const bool ttFlagFix = argc > 21 ? std::atoi(argv[21]) != 0 : true;
+    const bool ttFlagFix = argc > 21 ? std::atoi(argv[21]) != 0 : false;
     const bool pvsFix = argc > 22 ? std::atoi(argv[22]) != 0 : true;
     const bool smpPromptStop = argc > 23 ? std::atoi(argv[23]) != 0 : true;
     if (gamesPerSide <= 0 || depth <= 0 || threads == 0 || timeMs <= 0
         || plyLimit <= 0 || ruleLo < 0 || ruleHi < ruleLo
         || ruleHi >= static_cast<int>(RULE_COUNT)
         || variant < 0 || variant > 7 || midGap < 0 || repLead < 0) {
-        std::printf("usage: VsHeadCode.exe [gamesPerSide=20] [depth=10] [seed=1] [threads=8] [timeMs=5000] [plyLimit=80] [ruleLo=0] [ruleHi=3] [newTie=1] [newPv=1] [newHeadRow=0] [var=0..7] [newLmr=1] [midGap=0] [parRoot=1] [repLead=0] [flyBehind=-1] [tieGroups=1] [qStrict=1] [ttShallow=1] [ttFlagFix=1] [pvsFix=1] [smpPromptStop=1]\n");
+        std::printf("usage: VsHeadCode.exe [gamesPerSide=20] [depth=10] [seed=1] [threads=8] [timeMs=5000] [plyLimit=80] [ruleLo=0] [ruleHi=3] [newTie=1] [newPv=1] [newHeadRow=0] [var=0..7] [newLmr=1] [midGap=0] [parRoot=1] [repLead=0] [flyBehind=-1] [tieGroups=1] [qStrict=1] [ttShallow=1] [ttFlagFix=0] [pvsFix=1] [smpPromptStop=1]\n");
         return 2;
     }
 
