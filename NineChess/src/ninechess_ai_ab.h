@@ -291,8 +291,11 @@ private:
 
     struct MoveList {
         // 单个节点允许生成的最大走法数；超过后直接截断。
-        // 飞子规则下最大为 12 子 × 21 空位，256 留足余量。
-        static constexpr size_t MAX_COUNT = 256;
+        // 上界推导：canFly 仅在 onBoard <= minPiecesToSurvive（=3）时成立，
+        // 飞子最多 3 × 21 = 63 步；非飞中局每子最多 4 个邻接点，最多 12 × 4 = 48 步；
+        // 开局摆子最多 24 步，提子最多 12 步。故所有规则/阶段合法走法数 ≤ 63，
+        // 64 足够且与原逻辑走法顺序完全一致（原本走法数也从不超过 63）。
+        static constexpr size_t MAX_COUNT = 64;
 
         // 走法缓存数组。
         std::array<Move, MAX_COUNT> moves = {};
@@ -423,6 +426,17 @@ private:
     // 静默搜索的最大链深（提子链有界：盘面子数单调递减）。
     static constexpr int kMaxQuiescenceDepth = 12;
 
+    // 单线程本地统计（非原子；Lazy SMP 下每个 SearchContext 线程独占，
+    // 避免热路径上的原子加锁开销，搜索结束时统一汇总到类级 m_stats）。
+    struct LocalStats {
+        uint64_t nodes = 0;
+        uint64_t ttProbes = 0;
+        uint64_t ttHits = 0;
+        uint64_t ttStores = 0;
+        uint64_t betaCutoffs = 0;
+        uint64_t repetitionHits = 0;
+    };
+
     // 单线程搜索上下文；Lazy SMP 下每个工作线程一份，
     // 避免各线程在类成员上互相踩踏。
     struct SearchContext {
@@ -430,7 +444,7 @@ private:
         NineChess board;
 
         // 本线程统计（非原子；搜索结束时汇总到类级 m_stats）。
-        SearchStats stats;
+        LocalStats stats;
 
         // 杀手走法：每层最多 2 个，仅记录非提子走法。
         std::array<std::array<Move, 2>, kMaxPly> killers = {};
@@ -743,6 +757,10 @@ private:
 
     // 每个点位穿过的三连线数（= 结构价值），setChess 时按规则重建。
     std::array<int8_t, BOARD_SIZE> m_pointValue = {};
+
+    // m_pointValue 的按字节预求和表（256 项，值为该字节各 set bit 对应点位价值之和）；
+    // 点位价值只与 bit % 8 有关且最大为 3，故三个字节段可共用同一张表。
+    std::array<uint8_t, 256> m_pointValueByteLut = {};
 
     // 外部请求停止搜索的原子标志（多线程共享）。
     std::atomic<bool> m_requiredQuit;

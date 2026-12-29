@@ -108,6 +108,16 @@ void NineChess_AI_AB::setChess(const NineChess& chess)
     for (int32_t pos = 0; pos < BOARD_SIZE; ++pos) {
         m_pointValue[pos] = static_cast<int8_t>(chess.m_posLineCount[pos]);
     }
+    // 顺带填充按字节预求和的点位价值表（m_pointValue 最大为 3，单字节总和不超过 24）。
+    for (uint32_t byteVal = 0; byteVal < 256; ++byteVal) {
+        uint32_t sum = 0;
+        for (int bit = 0; bit < 8; ++bit) {
+            if (byteVal & (1u << bit)) {
+                sum += static_cast<uint32_t>(m_pointValue[bit]);
+            }
+        }
+        m_pointValueByteLut[byteVal] = static_cast<uint8_t>(sum);
+    }
     // 回放真实对局历史，构建重复检测用的局面哈希轨迹。
     buildRealHistoryTrail(chess);
 
@@ -432,12 +442,12 @@ void NineChess_AI_AB::publishResults(SearchContext& ctx, int64_t startTime)
 void NineChess_AI_AB::aggregateStats(const SearchContext* contexts, size_t count)
 {
     for (size_t i = 0; i < count; ++i) {
-        m_stats.nodes.fetch_add(contexts[i].stats.nodes.load());
-        m_stats.ttProbes.fetch_add(contexts[i].stats.ttProbes.load());
-        m_stats.ttHits.fetch_add(contexts[i].stats.ttHits.load());
-        m_stats.ttStores.fetch_add(contexts[i].stats.ttStores.load());
-        m_stats.betaCutoffs.fetch_add(contexts[i].stats.betaCutoffs.load());
-        m_stats.repetitionHits.fetch_add(contexts[i].stats.repetitionHits.load());
+        m_stats.nodes.fetch_add(contexts[i].stats.nodes);
+        m_stats.ttProbes.fetch_add(contexts[i].stats.ttProbes);
+        m_stats.ttHits.fetch_add(contexts[i].stats.ttHits);
+        m_stats.ttStores.fetch_add(contexts[i].stats.ttStores);
+        m_stats.betaCutoffs.fetch_add(contexts[i].stats.betaCutoffs);
+        m_stats.repetitionHits.fetch_add(contexts[i].stats.repetitionHits);
     }
 }
 
@@ -568,6 +578,28 @@ void NineChess_AI_AB::applyExactRootScoring(SearchContext& ctx)
         }
     }
 
+    // 单组代表走法的走法应用 / 窗口搜索 / 回退（串行与并行共用）。
+    // 调用方负责在进入前把 sc.board 置为 m_root 并重置硬哈希累加器。
+    const auto scoreGroup = [&](SearchContext& sc, size_t gi, int& valueOut) -> bool {
+        Snapshot snapshot;
+        applyMove(sc, groups[gi].members.front(), snapshot);
+        int value = 0;
+        bool withinGap = false;
+        if (rootMaximizing) {
+            const int alpha = std::max(-INF_SCORE, bestValue - gap - 1);
+            value = search(sc, depth - 1, alpha, INF_SCORE, 1);
+            withinGap = value > alpha;
+        }
+        else {
+            const int beta = std::min(INF_SCORE, bestValue + gap + 1);
+            value = search(sc, depth - 1, -INF_SCORE, beta, 1);
+            withinGap = value < beta;
+        }
+        undoMove(sc, snapshot);
+        valueOut = value;
+        return withinGap;
+    };
+
     const bool runParallel = m_options.parallelRootScoring && m_options.threads > 1
         && taskGroups.size() > 1;
     if (!runParallel) {
@@ -576,23 +608,10 @@ void NineChess_AI_AB::applyExactRootScoring(SearchContext& ctx)
                 break; // 时间到：候选集按已搜到的部分生效（最优组恒在候选内）
             }
             const size_t gi = taskGroups[k];
-            Snapshot snapshot;
             ctx.board = m_root;
             resetHardHashAccum(ctx);
-            applyMove(ctx, groups[gi].members.front(), snapshot);
             int value = 0;
-            bool withinGap = false;
-            if (rootMaximizing) {
-                const int alpha = std::max(-INF_SCORE, bestValue - gap - 1);
-                value = search(ctx, depth - 1, alpha, INF_SCORE, 1);
-                withinGap = value > alpha;
-            }
-            else {
-                const int beta = std::min(INF_SCORE, bestValue + gap + 1);
-                value = search(ctx, depth - 1, -INF_SCORE, beta, 1);
-                withinGap = value < beta;
-            }
-            undoMove(ctx, snapshot);
+            const bool withinGap = scoreGroup(ctx, gi, value);
 
             if (ctx.iterationAborted) {
                 break;
@@ -604,10 +623,13 @@ void NineChess_AI_AB::applyExactRootScoring(SearchContext& ctx)
         }
     }
     else {
-        // 并行路径（2026-10）：每个等价组一个独立 SearchContext（TT 仍共享、分片加锁），
+        // 并行路径（2026-10）：每个工作线程复用一个独立 SearchContext（TT 仍共享、分片加锁），
         // 只并行"组代表搜索"；最优组重推必须先行（各组窗口以它的精确值为基准）。
         std::atomic<size_t> nextTask{0u};
-        const auto worker = [&]() {
+        const size_t workerCount = std::min<size_t>(m_options.threads, taskGroups.size());
+        std::vector<LocalStats> workerStats(workerCount);
+        const auto worker = [&](size_t workerId) {
+            SearchContext local;
             for (;;) {
                 const size_t k = nextTask.fetch_add(1u, std::memory_order_relaxed);
                 if (k >= taskGroups.size()) {
@@ -618,7 +640,14 @@ void NineChess_AI_AB::applyExactRootScoring(SearchContext& ctx)
                 }
                 const size_t gi = taskGroups[k];
 
-                SearchContext local;
+                // 复用 local 时把搜索输入状态重置为与旧版"全新 local"完全一致，
+                // 保证各组分数不随任务调度顺序或复用历史变化。
+                local.killers = {};
+                local.history = {};
+                local.iterationAborted = false;
+                local.nodeCounterForTime = 0;
+                local.hashVerifyCounter = 0;
+                local.hashVerifyFailed = false;
                 local.board = m_root;
                 resetHardHashAccum(local);
                 // 与单线程路径同口径的重复检测种子：根局面哈希 + 真实的根前轨迹。
@@ -629,44 +658,35 @@ void NineChess_AI_AB::applyExactRootScoring(SearchContext& ctx)
                 }
                 local.positionHistory[0] = makePlainHash(local);
 
-                Snapshot snapshot;
-                applyMove(local, groups[gi].members.front(), snapshot);
                 int value = 0;
-                bool withinGap = false;
-                if (rootMaximizing) {
-                    const int alpha = std::max(-INF_SCORE, bestValue - gap - 1);
-                    value = search(local, depth - 1, alpha, INF_SCORE, 1);
-                    withinGap = value > alpha;
-                }
-                else {
-                    const int beta = std::min(INF_SCORE, bestValue + gap + 1);
-                    value = search(local, depth - 1, -INF_SCORE, beta, 1);
-                    withinGap = value < beta;
-                }
-                undoMove(local, snapshot);
+                const bool withinGap = scoreGroup(local, gi, value);
 
                 if (!local.iterationAborted && withinGap) {
                     groups[gi].value = value;
                     groups[gi].scored = true;
                 }
-                ctx.stats.nodes.fetch_add(local.stats.nodes.load(), std::memory_order_relaxed);
-                ctx.stats.ttProbes.fetch_add(local.stats.ttProbes.load(), std::memory_order_relaxed);
-                ctx.stats.ttHits.fetch_add(local.stats.ttHits.load(), std::memory_order_relaxed);
-                ctx.stats.ttStores.fetch_add(local.stats.ttStores.load(), std::memory_order_relaxed);
-                ctx.stats.betaCutoffs.fetch_add(local.stats.betaCutoffs.load(), std::memory_order_relaxed);
-                ctx.stats.repetitionHits.fetch_add(local.stats.repetitionHits.load(), std::memory_order_relaxed);
             }
+            // local.stats 跨任务累加，每个 worker 只写自己的槽位（无数据竞争）。
+            workerStats[workerId] = local.stats;
         };
 
-        const size_t workerCount = std::min<size_t>(m_options.threads, taskGroups.size());
         std::vector<std::thread> pool;
         pool.reserve(workerCount > 0 ? workerCount - 1 : 0);
         for (size_t t = 1; t < workerCount; ++t) {
-            pool.emplace_back(worker);
+            pool.emplace_back(worker, t);
         }
-        worker();
+        worker(0);
         for (std::thread& thread : pool) {
             thread.join();
+        }
+        // 所有 worker 退出后再由单线程汇总统计。
+        for (size_t w = 0; w < workerCount; ++w) {
+            ctx.stats.nodes += workerStats[w].nodes;
+            ctx.stats.ttProbes += workerStats[w].ttProbes;
+            ctx.stats.ttHits += workerStats[w].ttHits;
+            ctx.stats.ttStores += workerStats[w].ttStores;
+            ctx.stats.betaCutoffs += workerStats[w].betaCutoffs;
+            ctx.stats.repetitionHits += workerStats[w].repetitionHits;
         }
     }
 
@@ -831,11 +851,18 @@ int NineChess_AI_AB::search(SearchContext& ctx, int depth, int alpha, int beta, 
         return evaluateTerminal(ctx, ply);
     }
 
+    // 普通哈希缓存：浅层重复检测算过就直接复用为 TT key（plain 模式），
+    // 避免前 kRepetitionMaxPly 层中局/Plain 模式下每节点算两遍普通哈希。
+    uint64_t plainHashCache = 0;
+    bool hasPlainHashCache = false;
+
     // 重复检测：2/4/6/8 层内回到完全相同局面时，给当前轮次一个小惩罚，
     // 让引擎主动避免无意义的互磨循环。只在前 kRepetitionMaxPly 层进行
     // （深层节点数量巨大，逐个计算普通哈希会拖慢搜索，而重复主要影响浅层计划）。
     if (m_options.repetitionPenalty > 0 && ply <= kRepetitionMaxPly) {
-        ctx.positionHistory[ply] = makePlainHash(ctx);
+        plainHashCache = makePlainHash(ctx);
+        hasPlainHashCache = true;
+        ctx.positionHistory[ply] = plainHashCache;
         bool repeated = false;
         for (int back = 2; back <= 8 && back <= ply; back += 2) {
             if (ctx.positionHistory[ply - back] == ctx.positionHistory[ply]) {
@@ -903,7 +930,17 @@ int NineChess_AI_AB::search(SearchContext& ctx, int depth, int alpha, int beta, 
 
     // 本节点的置换表键只计算一次，probe 与 store 共用。
     // canonical 模式下一次计算要跑 16 个视角哈希，原来 probe/store 各算一遍是纯浪费。
-    const uint64_t hash = makeSearchHash(ctx);
+    // 普通哈希分支直接复用重复检测已算好的 plainHashCache（未算过才现算），
+    // 出口同样经 mix64 雪崩，与 makeSearchHash(ctx) 逐位等价。
+    uint64_t hash = 0;
+    if (m_options.hashMode == HashMode::Plain
+        || (m_options.hashMode == HashMode::OpeningCanonical
+            && ctx.board.getPhase() != GAME_OPENING)) {
+        hash = mix64(hasPlainHashCache ? plainHashCache : makePlainHash(ctx));
+    }
+    else {
+        hash = makeSearchHash(ctx);
+    }
 
     int ttValue = 0;
     Move ttMove;
@@ -1138,6 +1175,12 @@ int NineChess_AI_AB::quiescence(SearchContext& ctx, int alpha, int beta, int ply
         return evaluate(ctx, ply);
     }
 
+    // 节流中断检查（与 search 同频）：超时或外部 quit 时无需退回上层 search 才停。
+    if ((++ctx.nodeCounterForTime & 1023u) == 0u && (m_requiredQuit.load() || isTimeUp())) {
+        ctx.iterationAborted = true;
+        return evaluate(ctx, ply);
+    }
+
     const bool maximizing = ctx.board.getTurn() == PLAYER1;
     // 强制提子节点（走子成三后必须提子）不允许“不提子”的 stand-pat：
     // 旧实现先按静态评估做 stand-pat 截断，或在全部提子较差时返回静态分，
@@ -1253,17 +1296,17 @@ int NineChess_AI_AB::evaluate(SearchContext& ctx, int ply,
         (ctx.board.m_data.player1Board | ctx.board.m_data.player2Board | ctx.board.m_data.forbiddenBoard)
         & ctx.board.m_validBoardMask;
 
-    const int onBoardDiff = static_cast<int>(POPCOUNT32(board1))
-        - static_cast<int>(POPCOUNT32(board2));
-    const int inHandDiff =
-        static_cast<int>(ctx.board.getPlayer1InHand())
-        - static_cast<int>(ctx.board.getPlayer2InHand());
+    const int onBoard1 = static_cast<int>(POPCOUNT32(board1));
+    const int onBoard2 = static_cast<int>(POPCOUNT32(board2));
+    const int inHand1 = static_cast<int>(ctx.board.getPlayer1InHand());
+    const int inHand2 = static_cast<int>(ctx.board.getPlayer2InHand());
+    const int onBoardDiff = onBoard1 - onBoard2;
+    const int inHandDiff = inHand1 - inHand2;
 
     // 双方总子力（在盘 + 手牌）：胜利临近压力、步数急迫项与飞子折减共用。
-    const int total1 = static_cast<int>(ctx.board.getPlayer1OnBoardCount())
-        + static_cast<int>(ctx.board.getPlayer1InHand());
-    const int total2 = static_cast<int>(ctx.board.getPlayer2OnBoardCount())
-        + static_cast<int>(ctx.board.getPlayer2InHand());
+    // 在盘子数直接复用上面已掩码棋盘的 popcount，免去 getPlayerXOnBoardCount 重算。
+    const int total1 = onBoard1 + inHand1;
+    const int total2 = onBoard2 + inHand2;
 
     // 可提三连、活二、成三点、三连中棋子统计：单遍线扫描同时算齐双方
     // （旧实现每方各扫一遍全部连线）；编号规则下，历史中已登记过的
@@ -1285,7 +1328,9 @@ int NineChess_AI_AB::evaluate(SearchContext& ctx, int ply,
     // 点位结构价值：注意直线规则"每点恒 2 条线"并不意味着该项恒 0——
     // Σ(穿线数) = 2 × 己方在盘子数，因此该项实际等价于"物质差 ×2×pointValueWeight"
     // （默认 16 时相当于给物质再加 32/子）。这是历史既有行为，暂不改动，只在此注明。
-    const int pointValueDiff = countPointValue(ctx, board1) - countPointValue(ctx, board2);
+    const int pointValueDiff = ctx.board.m_rule.hasDiagonalLines
+        ? (countPointValue(ctx, board1) - countPointValue(ctx, board2))
+        : (2 * onBoardDiff);
 
     int mobility1 = 0;
     int mobility2 = 0;
@@ -1314,8 +1359,7 @@ int NineChess_AI_AB::evaluate(SearchContext& ctx, int ply,
     int32_t phaseT = 256;
     if (m_options.taperedEval) {
         const int32_t piecesPerSide = static_cast<int32_t>(ctx.board.m_rule.piecesPerSide);
-        const int32_t totalInHand = static_cast<int32_t>(ctx.board.getPlayer1InHand())
-            + static_cast<int32_t>(ctx.board.getPlayer2InHand());
+        const int32_t totalInHand = static_cast<int32_t>(inHand1 + inHand2);
         phaseT = piecesPerSide > 0
             ? std::min<int32_t>(256, totalInHand * 256 / (2 * piecesPerSide))
             : 0;
@@ -2481,12 +2525,10 @@ int NineChess_AI_AB::countPointValue(SearchContext& ctx, uint32_t board) const
         return 0;
     }
     board &= ctx.board.m_validBoardMask;
-    int sum = 0;
-    while (board != 0u) {
-        sum += m_pointValue[CTZ32(board)];
-        board &= board - 1u;
-    }
-    return sum;
+    // 按字节查表代替 CTZ 逐位累加（m_pointValue 只与 bit % 8 有关，三个字节段共用一表）。
+    return static_cast<int>(m_pointValueByteLut[board & 255u])
+        + static_cast<int>(m_pointValueByteLut[(board >> 8) & 255u])
+        + static_cast<int>(m_pointValueByteLut[board >> 16]);
 }
 
 bool NineChess_AI_AB::isSameMove(const Move& lhs, const Move& rhs) const

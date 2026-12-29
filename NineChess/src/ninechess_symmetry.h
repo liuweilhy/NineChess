@@ -29,6 +29,12 @@ struct SymmetryVariant {
     // 对于某条原线，变换后目标线的第 k 个位置对应原线的哪个槽位。
     // 九连棋映射 millHistory 时需要用它来重排 3 个编号槽。
     std::array<std::array<uint8_t, MILL>, 20> targetSource = {};
+
+    // 视角编号（0..15，与 NineChessSymmetry 内 m_variants 下标一致）。
+    uint32_t index = 0;
+
+    // 8 位分块位棋盘映射表：boardLut[c][byte] = byte 的第 b 位为 1 时置 1u << posMap[c*8+b]。
+    std::array<std::array<uint32_t, 256>, 3> boardLut = {};
 };
 
 class NineChessSymmetry
@@ -74,4 +80,6 @@ private:
     std::array<SymmetryVariant, SYMMETRY_COUNT> m_variants = {};
     std::array<size_t, SYMMETRY_COUNT> m_inverse = {};
     size_t m_count = 0;
+    bool m_built = false;
+    uint32_t m_builtLineCount = 0;
 };

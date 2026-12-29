@@ -921,7 +921,7 @@ bool NineChess::doPlace(int32_t pos, bool validate, bool updateView)
         }
     }
 
-    (void)tryFinishAfterPlaceOrMove(pos);
+    (void)tryFinishAfterPlaceOrMove(pos, updateView);
     if (updateView) {
         rebuildTip();
     }
@@ -939,7 +939,7 @@ bool NineChess::doCapture(int32_t pos, bool validate, bool updateView)
     }
 
     applyCapture(pos);
-    (void)tryFinishAfterCapture();
+    (void)tryFinishAfterCapture(updateView);
     if (updateView) {
         rebuildTip();
     }
@@ -995,7 +995,7 @@ void NineChess::applyCapture(int32_t pos)
     m_selectedPos = -1;
 }
 
-bool NineChess::tryFinishAfterPlaceOrMove(int32_t pos)
+bool NineChess::tryFinishAfterPlaceOrMove(int32_t pos, bool updateView)
 {
     const uint32_t newMills = addNewMills(pos);
     if (newMills > 0u) {
@@ -1015,16 +1015,16 @@ bool NineChess::tryFinishAfterPlaceOrMove(int32_t pos)
         toggleTurn();
         m_data.setAction(ACTION_PLACE);
 
-        if (trySetWinnerFromMaterialOrBoard()) {
+        if (trySetWinnerFromMaterialOrBoard(updateView)) {
             return true;
         }
 
         if (m_data.getPlayer1InHand() == 0u && m_data.getPlayer2InHand() == 0u) {
             enterMidgame();
-            if (trySetWinnerFromMaterialOrBoard()) {
+            if (trySetWinnerFromMaterialOrBoard(updateView)) {
                 return true;
             }
-            return tryHandleBlockedTurn();
+            return tryHandleBlockedTurn(updateView);
         }
         return false;
     }
@@ -1032,15 +1032,15 @@ bool NineChess::tryFinishAfterPlaceOrMove(int32_t pos)
     m_selectedPos = -1;
     toggleTurn();
     m_data.setAction(ACTION_CHOOSE);
-    if (trySetWinnerFromMaterialOrBoard()) {
+    if (trySetWinnerFromMaterialOrBoard(updateView)) {
         return true;
     }
-    return tryHandleBlockedTurn();
+    return tryHandleBlockedTurn(updateView);
 }
 
-bool NineChess::tryFinishAfterCapture()
+bool NineChess::tryFinishAfterCapture(bool updateView)
 {
-    if (trySetWinnerFromMaterialOrBoard()) {
+    if (trySetWinnerFromMaterialOrBoard(updateView)) {
         return true;
     }
 
@@ -1051,10 +1051,10 @@ bool NineChess::tryFinishAfterCapture()
     if (m_data.getPhase() == GAME_OPENING) {
         if (m_data.getPlayer1InHand() == 0u && m_data.getPlayer2InHand() == 0u) {
             enterMidgame();
-            if (trySetWinnerFromMaterialOrBoard()) {
+            if (trySetWinnerFromMaterialOrBoard(updateView)) {
                 return true;
             }
-            return tryHandleBlockedTurn();
+            return tryHandleBlockedTurn(updateView);
         }
 
         toggleTurn();
@@ -1064,26 +1064,35 @@ bool NineChess::tryFinishAfterCapture()
 
     toggleTurn();
     m_data.setAction(ACTION_CHOOSE);
-    if (trySetWinnerFromMaterialOrBoard()) {
+    if (trySetWinnerFromMaterialOrBoard(updateView)) {
         return true;
     }
-    return tryHandleBlockedTurn();
+    return tryHandleBlockedTurn(updateView);
 }
 
-bool NineChess::trySetWinnerFromMaterialOrBoard()
+bool NineChess::trySetWinnerFromMaterialOrBoard(bool updateView)
 {
     if (m_data.getPhase() == GAME_OVER) {
         return true;
     }
 
+    const auto finish = [this, updateView](Players winner, const char* tip) {
+        if (updateView) {
+            setGameOver(winner, tip);
+        }
+        else {
+            setGameOverState(winner);
+        }
+    };
+
     const uint32_t total1 = m_data.getPlayer1OnBoardCount() + m_data.getPlayer1InHand();
     const uint32_t total2 = m_data.getPlayer2OnBoardCount() + m_data.getPlayer2InHand();
     if (total1 < m_rule.minPiecesToSurvive) {
-        setGameOver(PLAYER2, "恭喜玩家2获胜！");
+        finish(PLAYER2, "恭喜玩家2获胜！");
         return true;
     }
     if (total2 < m_rule.minPiecesToSurvive) {
-        setGameOver(PLAYER1, "恭喜玩家1获胜！");
+        finish(PLAYER1, "恭喜玩家1获胜！");
         return true;
     }
 
@@ -1091,10 +1100,10 @@ bool NineChess::trySetWinnerFromMaterialOrBoard()
         const uint32_t onBoardTotal = m_data.getPlayer1OnBoardCount() + m_data.getPlayer2OnBoardCount();
         if (onBoardTotal >= BOARD_SIZE) {
             if (m_rule.fullBoardIsLoss) {
-                setGameOver(PLAYER2, "摆满棋盘，恭喜玩家2获胜！");
+                finish(PLAYER2, "摆满棋盘，恭喜玩家2获胜！");
             }
             else {
-                setGameOver(DRAW, "摆满棋盘，双方平局。");
+                finish(DRAW, "摆满棋盘，双方平局。");
             }
             return true;
         }
@@ -1103,7 +1112,7 @@ bool NineChess::trySetWinnerFromMaterialOrBoard()
     return false;
 }
 
-bool NineChess::tryHandleBlockedTurn()
+bool NineChess::tryHandleBlockedTurn(bool updateView)
 {
     if (m_data.getPhase() != GAME_MID || m_data.getAction() != ACTION_CHOOSE) {
         return false;
@@ -1115,15 +1124,25 @@ bool NineChess::tryHandleBlockedTurn()
 
     if (m_rule.blockedIsLoss) {
         const Players loser = m_data.getTurn();
-        setGameOver(opponentOf(loser), loser == PLAYER1
-            ? "玩家1无子可走，恭喜玩家2获胜！"
-            : "玩家2无子可走，恭喜玩家1获胜！");
+        if (updateView) {
+            setGameOver(opponentOf(loser), loser == PLAYER1
+                ? "玩家1无子可走，恭喜玩家2获胜！"
+                : "玩家2无子可走，恭喜玩家1获胜！");
+        }
+        else {
+            setGameOverState(opponentOf(loser));
+        }
         return true;
     }
 
     toggleTurn();
     if (!hasAnyLegalMove(m_data.getTurn())) {
-        setGameOver(DRAW, "双方均无子可走，平局。");
+        if (updateView) {
+            setGameOver(DRAW, "双方均无子可走，平局。");
+        }
+        else {
+            setGameOverState(DRAW);
+        }
         return true;
     }
     return false;
@@ -1331,13 +1350,18 @@ void NineChess::enterMidgame()
     m_data.setTurn(m_rule.defenderMovesFirst ? PLAYER2 : PLAYER1);
 }
 
-void NineChess::setGameOver(Players winner, const std::string& tipText)
+void NineChess::setGameOverState(Players winner)
 {
     m_winner = winner;
     m_selectedPos = -1;
     m_data.setState(GAME_OVER, ACTION_NONE,
         winner == PLAYER1 ? PLAYER1 : (winner == PLAYER2 ? PLAYER2 : NOBODY));
     m_data.clearPendingCaptures();
+}
+
+void NineChess::setGameOver(Players winner, const std::string& tipText)
+{
+    setGameOverState(winner);
     m_tip = tipText;
     m_tipArgs.clear();
 }

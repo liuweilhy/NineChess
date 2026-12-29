@@ -13,6 +13,7 @@
 
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <vector>
 
@@ -238,6 +239,8 @@ inline bool isMillKeyPlayer2(MillKey key)
 // getHashHard() 与 AI 的增量哈希共用这三个组件，保证
 // "全量重算"与"增量累加"两条路径逐位一致。定义在 ChessData 之后
 // （需要引用 ChessData::VALID_BOARD_MASK）。
+inline uint64_t hashLiteBoards(uint32_t status, uint32_t player1Board,
+    uint32_t player2Board, uint32_t forbiddenBoard);
 inline uint64_t hardHashLayerTerm(uint32_t layerBits, uint32_t player1Board,
     uint32_t player2Board, uint32_t layerIndex);
 inline uint64_t hardHashHistoryTerm(uint16_t millKey);
@@ -498,42 +501,7 @@ struct ChessData {
     //   高位拼接 status 中实际参与局面判定的有效位。
     inline uint64_t getHashLite() const
     {
-        const uint32_t player1 = player1Board & VALID_BOARD_MASK;
-        const uint32_t player2 = player2Board & VALID_BOARD_MASK;
-        const uint32_t forbidden = forbiddenBoard & VALID_BOARD_MASK;
-
-        // 这里使用“两平面交织”的方法，把 24 个点位各自编码成 2 bit。
-        //
-        // low 平面：
-        //   先手或禁点 -> 1
-        // high 平面：
-        //   后手或禁点 -> 1
-        //
-        // 于是每个点位自然形成：
-        //   00 空位
-        //   01 先手
-        //   10 后手
-        //   11 禁点
-        //
-        // 下面这 5 步 mask/shift 不是普通移位，而是在做 bit expand：
-        // 把原来的 24 个有效 bit 打散到 48 位中的偶数位上。
-        // 展开后的 low/high 再一奇一偶交织，就得到最终的 48 bit 棋盘编码。
-        uint64_t low = static_cast<uint64_t>((player1 | forbidden) & VALID_BOARD_MASK);
-        low = (low | (low << 16)) & 0x0000FFFF0000FFFFULL;
-        low = (low | (low << 8)) & 0x00FF00FF00FF00FFULL;
-        low = (low | (low << 4)) & 0x0F0F0F0F0F0F0F0FULL;
-        low = (low | (low << 2)) & 0x3333333333333333ULL;
-        low = (low | (low << 1)) & 0x5555555555555555ULL;
-
-        uint64_t high = static_cast<uint64_t>((player2 | forbidden) & VALID_BOARD_MASK);
-        high = (high | (high << 16)) & 0x0000FFFF0000FFFFULL;
-        high = (high | (high << 8)) & 0x00FF00FF00FF00FFULL;
-        high = (high | (high << 4)) & 0x0F0F0F0F0F0F0F0FULL;
-        high = (high | (high << 2)) & 0x3333333333333333ULL;
-        high = (high | (high << 1)) & 0x5555555555555555ULL;
-
-        return (low | (high << 1))
-            | (static_cast<uint64_t>(status & HASH_STATUS_MASK) << 48);
+        return hashLiteBoards(status, player1Board, player2Board, forbiddenBoard);
     }
 
     // 九连棋专用 hard hash。
@@ -584,8 +552,50 @@ inline uint64_t hashRotl64(uint64_t value, uint32_t shift)
     return realShift == 0u ? value : ((value << realShift) | (value >> (64u - realShift)));
 }
 
+// 8 bit 展开为 16 bit（第 b 位放到第 2*b 位）的查表：
+// 与原 getHashLite 的 5 步移位掩码展开逐位一致，24 bit 展开只需 3 次查表。
+inline const uint16_t* hashSpread8Table()
+{
+    static const std::array<uint16_t, 256> table = []() {
+        std::array<uint16_t, 256> t{};
+        for (uint32_t v = 0; v < 256; ++v) {
+            uint16_t out = 0;
+            for (uint32_t b = 0; b < 8; ++b) {
+                if ((v & (1u << b)) != 0u) {
+                    out = static_cast<uint16_t>(out | (1u << (2u * b)));
+                }
+            }
+            t[v] = out;
+        }
+        return t;
+    }();
+    return table.data();
+}
+
+// 与 ChessData::getHashLite() 完全同一公式的自由函数版：
+// 便于对称视角等只持有映射后棋盘的场景直接调用，无需构造临时 ChessData（含 vector）。
+inline uint64_t hashLiteBoards(uint32_t status, uint32_t player1Board,
+    uint32_t player2Board, uint32_t forbiddenBoard)
+{
+    const uint32_t validMask = ChessData::VALID_BOARD_MASK;
+    const uint32_t p1 = player1Board & validMask;
+    const uint32_t p2 = player2Board & validMask;
+    const uint32_t forb = forbiddenBoard & validMask;
+    const uint16_t* spread = hashSpread8Table();
+    const auto expand24 = [spread](uint32_t v) -> uint64_t {
+        v &= ChessData::VALID_BOARD_MASK;
+        return static_cast<uint64_t>(spread[v & 0xffu])
+            | (static_cast<uint64_t>(spread[(v >> 8) & 0xffu]) << 16)
+            | (static_cast<uint64_t>(spread[v >> 16]) << 32);
+    };
+    return (expand24(p1 | forb) | (expand24(p2 | forb) << 1))
+        | (static_cast<uint64_t>(status & ChessData::HASH_STATUS_MASK) << 48);
+}
+
 // 第 layerIndex 个编号层的混合项：
 // 层编码 = 先手该号棋位置 | 后手位置<<5 | 层号<<10（位置 0 表示不在盘上）。
+// 混合结果只取决于 (layerIndex, player1Pos, player2Pos)，用预计算表替代每次 2 次 hashMix64 乘法，
+// 表内元素由原公式逐格生成，返回值与原实现逐位一致。
 inline uint64_t hardHashLayerTerm(uint32_t layerBits, uint32_t player1Board,
     uint32_t player2Board, uint32_t layerIndex)
 {
@@ -597,6 +607,27 @@ inline uint64_t hardHashLayerTerm(uint32_t layerBits, uint32_t player1Board,
     const uint32_t player1Pos = player1Piece == 0u ? 0u : (CTZ32(player1Piece) + 1u);
     const uint32_t player2Pos = player2Piece == 0u ? 0u : (CTZ32(player2Piece) + 1u);
 
+    struct LayerTermTable {
+        uint64_t value[NUMBERED_PIECE_COUNT][25][25];
+        LayerTermTable()
+        {
+            for (uint32_t i = 0; i < NUMBERED_PIECE_COUNT; ++i) {
+                for (uint32_t p1 = 0; p1 <= 24; ++p1) {
+                    for (uint32_t p2 = 0; p2 <= 24; ++p2) {
+                        const uint64_t layerCode = static_cast<uint64_t>(p1)
+                            | (static_cast<uint64_t>(p2) << 5)
+                            | (static_cast<uint64_t>(i) << 10);
+                        value[i][p1][p2] = hashRotl64(
+                            hashMix64(layerCode + 0x9e3779b97f4a7c15ULL), 5u * i + 1u);
+                    }
+                }
+            }
+        }
+    };
+    static const LayerTermTable table;
+    if (layerIndex < NUMBERED_PIECE_COUNT) {
+        return table.value[layerIndex][player1Pos][player2Pos];
+    }
     const uint64_t layerCode = static_cast<uint64_t>(player1Pos)
         | (static_cast<uint64_t>(player2Pos) << 5)
         | (static_cast<uint64_t>(layerIndex) << 10);
@@ -616,8 +647,18 @@ inline uint64_t hardHashCombine(uint64_t liteHash, uint64_t layerAccum,
     uint64_t historyAccum, size_t historySize)
 {
     const uint64_t base = hashMix64(liteHash ^ 0x6a09e667f3bcc909ULL) ^ layerAccum;
-    const uint64_t historyHash =
-        hashMix64(static_cast<uint64_t>(historySize) + 0xd1b54a32d192ed03ULL) ^ historyAccum;
+    // 历史三连表长只做种子的 hashMix64：预计算小表（超长回退原公式），返回值逐位一致。
+    static const std::array<uint64_t, 4096> sizeMix = []() {
+        std::array<uint64_t, 4096> m{};
+        for (size_t i = 0; i < m.size(); ++i) {
+            m[i] = hashMix64(static_cast<uint64_t>(i) + 0xd1b54a32d192ed03ULL);
+        }
+        return m;
+    }();
+    const uint64_t sizeSeed = historySize < sizeMix.size()
+        ? sizeMix[historySize]
+        : hashMix64(static_cast<uint64_t>(historySize) + 0xd1b54a32d192ed03ULL);
+    const uint64_t historyHash = sizeSeed ^ historyAccum;
     return hashMix64(base ^ hashRotl64(historyHash, 29u));
 }
 

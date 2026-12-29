@@ -465,16 +465,17 @@ protected:
     void applyCapture(int32_t pos);
 
     // 落子或移子后，处理成三、切换阶段、切换轮次和胜负判断。
-    bool tryFinishAfterPlaceOrMove(int32_t pos);
+    // updateView=false（AI Fast 路径）时不构造/写入提示文本，避免终局字符串堆分配。
+    bool tryFinishAfterPlaceOrMove(int32_t pos, bool updateView = true);
 
     // 提子后，处理剩余提子数、切换阶段、切换轮次和胜负判断。
-    bool tryFinishAfterCapture();
+    bool tryFinishAfterCapture(bool updateView = true);
 
     // 仅从棋子数量和棋盘是否摆满角度判断是否已经分胜负。
-    bool trySetWinnerFromMaterialOrBoard();
+    bool trySetWinnerFromMaterialOrBoard(bool updateView = true);
 
     // 在中局选子阶段处理“无子可走”的情况。
-    bool tryHandleBlockedTurn();
+    bool tryHandleBlockedTurn(bool updateView = true);
 
     // 统计某个点位上的棋子当前参与了多少条三连。
     uint32_t countMillsAt(int32_t pos) const;
@@ -519,7 +520,10 @@ protected:
     // 把局面切换到中局走子阶段。
     void enterMidgame();
 
-    // 设置赢家并进入 GAME_OVER 状态。
+    // 只更新胜负与状态位并进入 GAME_OVER，不触碰 m_tip/m_tipArgs。
+    void setGameOverState(Players winner);
+
+    // 设置赢家并进入 GAME_OVER 状态（维护提示文本）。
     void setGameOver(Players winner, const std::string& tipText);
 
     // 按当前局面重建 m_tip。
