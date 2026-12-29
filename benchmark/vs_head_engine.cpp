@@ -11,7 +11,7 @@
 //                        [newTie=1] [newPv=1] [newHeadRow=0] [var=0] [newLmr=1] [midGap=0]
 //                        [parRoot=1] [repLead=0] [flyBehind=-1] [tieGroups=1]
 //                        [qStrict=1] [ttShallow=1]
-//                        [ttFlagFix=0] [pvsFix=1] [smpPromptStop=1]
+//                        [ttFlagFix=0] [pvsFix=1] [smpPromptStop=0]
 // midGap = 全程层（randomPlies 之后）的近似分随机阈值；0 = 仅精确同分（默认）。
 // parRoot = 根随机层等价组并行（1 = 开）；repLead = 领先时重复惩罚上限（0 = 关）；
 // flyBehind = 飞子方落后时的机动性千分比（-1 = 关）；
@@ -303,12 +303,12 @@ int main(int argc, char** argv)
     const bool ttShallow = argc > 20 ? std::atoi(argv[20]) != 0 : true; // 候选侧开关，默认引擎默认
     const bool ttFlagFix = argc > 21 ? std::atoi(argv[21]) != 0 : false;
     const bool pvsFix = argc > 22 ? std::atoi(argv[22]) != 0 : true;
-    const bool smpPromptStop = argc > 23 ? std::atoi(argv[23]) != 0 : true;
+    const bool smpPromptStop = argc > 23 ? std::atoi(argv[23]) != 0 : false;
     if (gamesPerSide <= 0 || depth <= 0 || threads == 0 || timeMs <= 0
         || plyLimit <= 0 || ruleLo < 0 || ruleHi < ruleLo
         || ruleHi >= static_cast<int>(RULE_COUNT)
         || variant < 0 || variant > 7 || midGap < 0 || repLead < 0) {
-        std::printf("usage: VsHeadCode.exe [gamesPerSide=20] [depth=10] [seed=1] [threads=8] [timeMs=5000] [plyLimit=80] [ruleLo=0] [ruleHi=3] [newTie=1] [newPv=1] [newHeadRow=0] [var=0..7] [newLmr=1] [midGap=0] [parRoot=1] [repLead=0] [flyBehind=-1] [tieGroups=1] [qStrict=1] [ttShallow=1] [ttFlagFix=0] [pvsFix=1] [smpPromptStop=1]\n");
+        std::printf("usage: VsHeadCode.exe [gamesPerSide=20] [depth=10] [seed=1] [threads=8] [timeMs=5000] [plyLimit=80] [ruleLo=0] [ruleHi=3] [newTie=1] [newPv=1] [newHeadRow=0] [var=0..7] [newLmr=1] [midGap=0] [parRoot=1] [repLead=0] [flyBehind=-1] [tieGroups=1] [qStrict=1] [ttShallow=1] [ttFlagFix=0] [pvsFix=1] [smpPromptStop=0]\n");
         return 2;
     }
 

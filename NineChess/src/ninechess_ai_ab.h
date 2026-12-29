@@ -171,7 +171,7 @@ public:
                                         // 只合并遍历次数，不改变 minimizer 侧
                                         // "对已拒绝走法做全深复验"的保险语义。
                                         // A/B 开关（VsHeadCode 的 newLmr）。
-        bool ttFlagFix = false;         // 入库 flag 窗口修正（2026-12 固定层数批 B，默认开）：
+        bool ttFlagFix = false;         // 入库 flag 窗口修正（2026-12 固定层数批 B，默认关）：
                                         // true = 以 probeTransposition 收紧后的本轮实际搜索窗口
                                         // 判定 EXACT/UPPER/LOWER；false = 旧行为（用探表前窗口，
                                         // 会把收紧窗口内的 fail-low/high 界值误标为 TT_EXACT）。
@@ -182,7 +182,7 @@ public:
                                         // false = 旧行为（双侧有限窗口才做非根 PVS，根节点全窗搜）。
                                         // 不影响 LMR 重搜触发 value > alpha（保持不变）。
                                         // A/B 隔离孔位：VsHeadCode 第 22 参数 / OrderProbe 第 12 参数。
-        bool smpPromptStop = true;      // Lazy SMP 及时收尾（2026-12 固定层数批 B，默认开）：
+        bool smpPromptStop = false;     // Lazy SMP 及时收尾（2026-12 固定层数批 B，默认关）：
                                         // true = worker 在节点节流检查/根节点循环/静默中同步检查
                                         // m_masterDone，主线程完成后立即停止必然不被采用的尾活；
                                         // false = 旧行为（仅迭代边界检查）。单线程恒无影响。
