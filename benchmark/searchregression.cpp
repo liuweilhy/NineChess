@@ -5,12 +5,15 @@
 // 根随机部分用公共 API 验证：同种子可复现、空盘 24 等价落点跨种子多样且全部
 // 合法、全程层（randomGapMid=0）只从精确同分候选中选择、后手根视角、
 // 跨种子根分表逐位一致。
+// E/F/G 覆盖 ttFlagFix / pvsFix / smpPromptStop 三个开关的白盒语义与烟雾。
 // 用法: SearchRegression.exe [快速=0]（快速=1 时把自对弈烟雾测试缩到每规则 1 局）
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <functional>
+#include <mutex>
 #include <random>
 #include <set>
 #include <string>
@@ -100,6 +103,33 @@ public:
         int depth, int& alpha, int& beta, int& value, Move& ttMove, int ply)
     {
         return engine.probeTransposition(ctx, hash, depth, alpha, beta, value, ttMove, ply);
+    }
+
+    static int searchNode(Engine& engine, Context& ctx, int depth, int alpha, int beta, int ply)
+    {
+        return engine.search(ctx, depth, alpha, beta, ply);
+    }
+
+    // 直接按 probeTransposition 的分片/桶索引读槽位原始打包字段（不改写窗口与统计）。
+    static bool inspectTT(const Engine& engine, uint64_t hash,
+        int& depthOut, int& valueOut, int& flagOut)
+    {
+        Engine::TTStore& store = *engine.m_tt;
+        Engine::TTStore::Shard& shard =
+            store.shards[hash & (Engine::TTStore::SHARD_COUNT - 1u)];
+        Engine::TTStore::TTBucket& bucket =
+            shard.buckets[(hash >> 8) & (Engine::TTStore::BUCKET_COUNT - 1u)];
+        std::lock_guard<std::mutex> lock(shard.mutex);
+        for (const Engine::TTStore::TTSlot& slot : bucket.slotArray) {
+            if (slot.key == hash) {
+                depthOut = static_cast<int>(slot.metaB & 0xffu);
+                valueOut = static_cast<int>(static_cast<int16_t>(slot.metaA & 0xffffu));
+                flagOut = static_cast<int>(
+                    (slot.metaA >> Engine::TTStore::TT_FLAG_SHIFT) & 0x3u);
+                return true;
+            }
+        }
+        return false;
     }
 };
 
@@ -716,6 +746,298 @@ void testFullSearchSmoke(int gamesPerRule)
     }
 }
 
+// ============ E. ttFlagFix：探表收紧后窗口决定入库 flag ============
+
+void testTtFlagFix()
+{
+    std::printf("== E. ttFlagFix（探表收紧后窗口决定入库 flag）==\n");
+    // 与 Engine::TT_EXACT / TT_LOWER / TT_UPPER 数值一致（私有常量口径）。
+    constexpr int kTtExact = 0;
+    constexpr int kTtLower = 1;
+    constexpr int kTtUpper = 2;
+
+    for (bool useFix : { false, true }) {
+        // 每个模式各用一个全新 Engine（置换表干净），两模式同种子同遍历顺序。
+        Probe::Engine engine;
+        Probe::Engine::SearchOptions options;
+        options.timeLimitMs = 0;
+        options.threads = 1;
+        options.randomness = 0;
+        options.dynamicDepth = false;
+        options.quiescenceStrictCapture = true;
+        options.ttMoveFromShallow = true;
+        options.ttFlagFix = useFix;
+        options.seed = 1;
+        engine.setOptions(options);
+        engine.setHashVerification(true);
+
+        std::mt19937_64 rng(20261229);
+        int checked = 0;
+        int tightened = 0;
+        int violations = 0;
+        int positions = 0;
+        for (uint32_t rule = 0; rule < 4; ++rule) {
+            for (int sample = 0; sample < 60; ++sample) {
+                NineChess game;
+                game.setRule(rule);
+                game.start();
+                const int warmPlies = 8 + static_cast<int>(rng() % 23u); // 8~30 手
+                for (int i = 0; i < warmPlies; ++i) {
+                    if (!randomLegalMove(game, rng)) {
+                        break;
+                    }
+                }
+                if (game.whoWin() != NineChess::NOBODY) {
+                    continue;
+                }
+                ++positions;
+                engine.setChess(game);
+                for (int center : { -200, 0, 200 }) {
+                    // 窄轮（留界）：depth 4 留下 center±24 的 LOWER/UPPER 界条目。
+                    Probe::Context ctx;
+                    Probe::makeContext(engine, ctx);
+                    ctx.iterationAborted = false;
+                    Probe::searchNode(engine, ctx, 4, center - 24, center + 24, 0);
+
+                    // 宽轮（收紧但不交叉）：preCut == false 时 search 内部探查相同。
+                    Probe::makeContext(engine, ctx);
+                    ctx.iterationAborted = false;
+                    const uint64_t hash = Probe::makeSearchHash(engine, ctx);
+                    const int wideAlpha = center - 1500;
+                    const int wideBeta = center + 1500;
+                    int simA = wideAlpha;
+                    int simB = wideBeta;
+                    int tv = 0;
+                    Probe::Move ttMove;
+                    const bool preCut = Probe::probeTransposition(engine, ctx, hash, 4,
+                        simA, simB, tv, ttMove, 0);
+                    if (preCut) {
+                        continue;
+                    }
+                    Probe::searchNode(engine, ctx, 4, wideAlpha, wideBeta, 0);
+
+                    int dOut = -1;
+                    int valOut = 0;
+                    int flagOut = -1;
+                    if (!Probe::inspectTT(engine, hash, dOut, valOut, flagOut)
+                        || dOut != 4 || std::abs(valOut) >= 29000) {
+                        continue;
+                    }
+                    ++checked;
+                    if (simA != wideAlpha || simB != wideBeta) {
+                        ++tightened;
+                    }
+                    bool flagOk = false;
+                    if (flagOut == kTtExact) {
+                        flagOk = (valOut > simA && valOut < simB);
+                    }
+                    else if (flagOut == kTtUpper) {
+                        flagOk = (valOut <= simA);
+                    }
+                    else if (flagOut == kTtLower) {
+                        flagOk = (valOut >= simB);
+                    }
+                    if (!flagOk) {
+                        ++violations;
+                    }
+                }
+            }
+        }
+        check(!engine.lastHashVerifyFailed(), "ttFlagFix 采样期间增量哈希校验通过");
+        std::printf("  ttFlagFix=%d: positions=%d checked=%d tightened=%d violations=%d\n",
+            useFix ? 1 : 0, positions, checked, tightened, violations);
+        if (useFix) {
+            check(violations == 0, "ttFlagFix=true 时入库 flag 0 违规");
+            check(tightened >= 20, "ttFlagFix=true 覆盖足够的窗口收紧样本（>=20）");
+        }
+        else {
+            check(violations >= 1, "ttFlagFix=false 至少暴露 1 例误标 flag");
+        }
+    }
+}
+
+// ============ F. pvsFix：PVS 窗口修正与开关隔离 ============
+
+void testPvsFix()
+{
+    std::printf("== F. pvsFix（PVS 窗口修正与开关隔离）==\n");
+    std::mt19937_64 rng(20261230);
+    std::vector<NineChess> positions;
+    for (uint32_t rule = 0; rule < 4; ++rule) {
+        int added = 0;
+        int attempts = 0;
+        while (added < 6 && attempts < 200) {
+            ++attempts;
+            NineChess game;
+            game.setRule(rule);
+            game.start();
+            const int warmPlies = 8 + static_cast<int>(rng() % 23u);
+            for (int i = 0; i < warmPlies; ++i) {
+                if (!randomLegalMove(game, rng)) {
+                    break;
+                }
+            }
+            if (game.whoWin() != NineChess::NOBODY) {
+                continue;
+            }
+            positions.push_back(game);
+            ++added;
+        }
+        check(added == 6, "pvsFix 每规则凑满 6 个非终局热身局面");
+    }
+
+    int index = 0;
+    for (const NineChess& game : positions) {
+        ++index;
+        Probe::Engine::SearchOptions base;
+        base.timeLimitMs = 0;
+        base.threads = 1;
+        base.randomness = 0;
+        base.dynamicDepth = false;
+        base.seed = 12345;
+
+        // A/B：关闭 pvSearch 时 pvsFix 开关必须逐位等价。
+        Probe::Engine a;
+        Probe::Engine::SearchOptions optA = base;
+        optA.pvSearch = false;
+        optA.pvsFix = false;
+        a.setOptions(optA);
+        a.setChess(game);
+        const int vA = a.alphaBetaPruning(6);
+        const std::string moveA = a.bestMove();
+        Probe::Engine::SearchStats statsA;
+        a.snapshotStats(statsA);
+
+        Probe::Engine b;
+        Probe::Engine::SearchOptions optB = base;
+        optB.pvSearch = false;
+        optB.pvsFix = true;
+        b.setOptions(optB);
+        b.setChess(game);
+        const int vB = b.alphaBetaPruning(6);
+        const std::string moveB = b.bestMove();
+        Probe::Engine::SearchStats statsB;
+        b.snapshotStats(statsB);
+
+        const std::string tag = "局面 " + std::to_string(index) + " ";
+        check(vB == vA, tag + "pvSearch=false 时 pvsFix 不改估值");
+        check(moveB == moveA, tag + "pvSearch=false 时 pvsFix 不改最佳走法");
+        check(statsB.nodes.load() == statsA.nodes.load(),
+            tag + "pvSearch=false 时 pvsFix 不改节点数");
+
+        // C/D：开启 pvSearch + pvsFix 时结果确定可复现且走法合法、完成目标深度。
+        Probe::Engine c;
+        Probe::Engine::SearchOptions optC = base;
+        optC.pvSearch = true;
+        optC.pvsFix = true;
+        c.setOptions(optC);
+        c.setChess(game);
+        const int vC = c.alphaBetaPruning(6);
+        const std::string moveC = c.bestMove();
+        Probe::Engine::SearchStats statsC;
+        c.snapshotStats(statsC);
+        NineChess gameC = game;
+        check(c.getLastCompletedDepth() == 6, tag + "pvsFix=true alphaBetaPruning(6) 完成深度 6");
+        check(!moveC.empty() && moveC != "error!" && gameC.command(moveC.c_str()),
+            tag + "pvsFix=true 最佳走法合法");
+
+        Probe::Engine d;
+        Probe::Engine::SearchOptions optD = optC;
+        d.setOptions(optD);
+        d.setChess(game);
+        const int vD = d.alphaBetaPruning(6);
+        const std::string moveD = d.bestMove();
+        Probe::Engine::SearchStats statsD;
+        d.snapshotStats(statsD);
+        check(vD == vC, tag + "同配置两次搜索估值一致");
+        check(moveD == moveC, tag + "同配置两次搜索最佳走法一致");
+        check(statsD.nodes.load() == statsC.nodes.load(),
+            tag + "同配置两次搜索节点数一致");
+    }
+    std::printf("  完成 %zu 个局面的 A/B 隔离与 C/D 确定性检查\n", positions.size());
+}
+
+// ============ G. smpPromptStop：多线程收尾烟雾 ============
+
+void testSmpPromptStopSmoke()
+{
+    std::printf("== G. smpPromptStop 多线程收尾烟雾 ==\n");
+    std::mt19937_64 rng(20261231);
+    for (uint32_t rule = 0; rule < 4; ++rule) {
+        int doneCount = 0;
+        int attempts = 0;
+        while (doneCount < 2 && attempts < 100) {
+            ++attempts;
+            NineChess game;
+            game.setRule(rule);
+            game.start();
+            const int warmPlies = 10 + static_cast<int>(rng() % 21u);
+            for (int i = 0; i < warmPlies; ++i) {
+                if (!randomLegalMove(game, rng)) {
+                    break;
+                }
+            }
+            if (game.whoWin() != NineChess::NOBODY) {
+                continue;
+            }
+            ++doneCount;
+            Probe::Engine engine;
+            Probe::Engine::SearchOptions options;
+            options.timeLimitMs = 5000;
+            options.threads = 4;
+            options.randomness = 1;
+            options.dynamicDepth = false;
+            options.smpPromptStop = true;
+            options.seed = 20260000ull + rule * 100u + static_cast<uint64_t>(doneCount);
+            engine.setOptions(options);
+            if (doneCount == 1) {
+                engine.setHashVerification(true);
+            }
+            engine.setChess(game);
+            engine.alphaBetaPruning(9);
+            const char* cmd = engine.bestMove();
+            NineChess probeGame = game;
+            check(std::strcmp(cmd, "error!") != 0 && probeGame.command(cmd),
+                "smpPromptStop 多线程 depth 9 走法合法");
+            check(engine.getLastCompletedDepth() >= 1,
+                "smpPromptStop 多线程 depth 9 至少完成 1 层");
+            check(!engine.lastHashVerifyFailed(),
+                "smpPromptStop 多线程 depth 9 增量哈希校验通过");
+        }
+
+        // 短限时深目标：验证限时内正常收尾返回合法走法（记录耗时，不设严苛上限）。
+        NineChess shortGame;
+        shortGame.setRule(rule);
+        shortGame.start();
+        for (int i = 0; i < 16; ++i) {
+            if (!randomLegalMove(shortGame, rng)) {
+                break;
+            }
+        }
+        Probe::Engine shortEngine;
+        Probe::Engine::SearchOptions shortOpt;
+        shortOpt.timeLimitMs = 25;
+        shortOpt.threads = 4;
+        shortOpt.randomness = 1;
+        shortOpt.dynamicDepth = false;
+        shortOpt.smpPromptStop = true;
+        shortOpt.seed = 20269900ull + rule;
+        shortEngine.setOptions(shortOpt);
+        shortEngine.setChess(shortGame);
+        const auto t0 = std::chrono::steady_clock::now();
+        shortEngine.alphaBetaPruning(20);
+        const auto t1 = std::chrono::steady_clock::now();
+        const long long elapsedMs =
+            std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count();
+        const char* shortCmd = shortEngine.bestMove();
+        NineChess shortProbe = shortGame;
+        check(std::strcmp(shortCmd, "error!") != 0 && shortProbe.command(shortCmd),
+            "smpPromptStop 25ms 限时深目标走法合法");
+        std::printf("  规则 %u: 25ms 限时实际耗时 %lldms doneDepth=%d\n",
+            rule, elapsedMs, shortEngine.getLastCompletedDepth());
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv)
@@ -725,6 +1047,9 @@ int main(int argc, char** argv)
     testTtMoveFromShallow();
     testRootRandomness();
     testFullSearchSmoke(fast ? 1 : 2);
+    testTtFlagFix();
+    testPvsFix();
+    testSmpPromptStopSmoke();
     if (g_failures == 0) {
         std::printf("==== SearchRegression PASS ====\n");
         return 0;

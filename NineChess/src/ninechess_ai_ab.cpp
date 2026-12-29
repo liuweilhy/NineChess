@@ -789,7 +789,8 @@ int NineChess_AI_AB::searchRoot(SearchContext& ctx, int depth, int alpha, int be
     ctx.iterationBestMove = moves.moves[0];
 
     for (size_t i = 0; i < moves.count; ++i) {
-        if (m_requiredQuit.load() || isTimeUp()) {
+        if (m_requiredQuit.load() || isTimeUp()
+            || (m_options.smpPromptStop && m_masterDone.load())) {
             ctx.iterationAborted = true;
             break;
         }
@@ -797,8 +798,28 @@ int NineChess_AI_AB::searchRoot(SearchContext& ctx, int depth, int alpha, int be
 
         Snapshot snapshot;
         applyMove(ctx, moves.moves[i], snapshot);
-        const int value = search(ctx, depth - 1, alpha, beta, 1);
-        undoMove(ctx, snapshot);
+        int value = 0;
+        if (m_options.pvsFix && m_options.pvSearch && i > 0u) {
+            // 根节点 PVS（pvsFix）：非首走法先零宽窗口试探，仅当值落回
+            // (alpha, beta) 内才以当前全窗重搜。maximizer 试探 [alpha, alpha+1]，
+            // minimizer 试探 [beta-1, beta]（循环不变量保证 alpha < beta，窗口有效）。
+            value = maximizing
+                ? search(ctx, depth - 1, alpha, alpha + 1, 1)
+                : search(ctx, depth - 1, beta - 1, beta, 1);
+            undoMove(ctx, snapshot);
+            if (ctx.iterationAborted) {
+                break;
+            }
+            if (value > alpha && value < beta) {
+                applyMove(ctx, moves.moves[i], snapshot);
+                value = search(ctx, depth - 1, alpha, beta, 1);
+                undoMove(ctx, snapshot);
+            }
+        }
+        else {
+            value = search(ctx, depth - 1, alpha, beta, 1);
+            undoMove(ctx, snapshot);
+        }
 
         if (ctx.iterationAborted) {
             break;
@@ -841,7 +862,9 @@ int NineChess_AI_AB::search(SearchContext& ctx, int depth, int alpha, int beta, 
     }
 
     // 时间预算：每 1024 个节点检查一次，避免高频时钟调用拖慢搜索。
-    if ((++ctx.nodeCounterForTime & 1023u) == 0u && isTimeUp()) {
+    // smpPromptStop 开启时 worker 同步检查 m_masterDone（主线程恒在完成后才置位，不影响主线程自身）。
+    if ((++ctx.nodeCounterForTime & 1023u) == 0u
+        && (isTimeUp() || (m_options.smpPromptStop && m_masterDone.load()))) {
         ctx.iterationAborted = true;
         return evaluate(ctx, ply);
     }
@@ -951,6 +974,9 @@ int NineChess_AI_AB::search(SearchContext& ctx, int depth, int alpha, int beta, 
     if (probeTransposition(ctx, hash, depth, alpha, beta, ttValue, ttMove, ply)) {
         return ttValue;
     }
+    // TT 边界命中会收紧 alpha/beta；本轮走法搜索实际在该收紧后的窗口上进行。
+    const int searchAlpha = alpha;
+    const int searchBeta = beta;
 
     // ===== 浅层剪枝（futility，写死阈值，不再新增开关） =====
     // 1) 逆 futility（RFC）：静态估值好到“减去裕度仍出窗口”时直接按估值返回。
@@ -1031,7 +1057,9 @@ int NineChess_AI_AB::search(SearchContext& ctx, int depth, int alpha, int beta, 
         // 排序质量越高试探失败率越高，等效子树越小。
         int childAlpha = alpha;
         int childBeta = beta;
-        if (m_options.pvSearch && i > 0u && alpha > -INF_SCORE && beta < INF_SCORE) {
+        if (m_options.pvSearch && i > 0u
+            && (m_options.pvsFix ? (alpha + 1 < beta)
+                : (alpha > -INF_SCORE && beta < INF_SCORE))) {
             if (maximizing) {
                 childBeta = alpha + 1;
             }
@@ -1159,8 +1187,11 @@ int NineChess_AI_AB::search(SearchContext& ctx, int depth, int alpha, int beta, 
         bestValue = maximizing ? standPat + 400 : standPat - 400;
     }
 
-    // 用进入节点时的原始窗口来决定 bestValue 是精确值、上界还是下界。
-    storeTransposition(ctx, hash, depth, bestValue, originalAlpha, originalBeta,
+    // ttFlagFix 开启时以探表收紧后的实际搜索窗口（searchAlpha/searchBeta）判定入库 flag；
+    // 关闭时沿用旧行为（探表前的 originalAlpha/originalBeta，用于 A/B 隔离）。
+    storeTransposition(ctx, hash, depth, bestValue,
+        m_options.ttFlagFix ? searchAlpha : originalAlpha,
+        m_options.ttFlagFix ? searchBeta : originalBeta,
         hasBestMove ? bestMoveAtNode : Move(), ply);
     return bestValue;
 }
@@ -1175,8 +1206,10 @@ int NineChess_AI_AB::quiescence(SearchContext& ctx, int alpha, int beta, int ply
         return evaluate(ctx, ply);
     }
 
-    // 节流中断检查（与 search 同频）：超时或外部 quit 时无需退回上层 search 才停。
-    if ((++ctx.nodeCounterForTime & 1023u) == 0u && (m_requiredQuit.load() || isTimeUp())) {
+    // 节流中断检查（与 search 同频）：超时、外部 quit 或（smpPromptStop 下）主线程已完成时立即停。
+    if ((++ctx.nodeCounterForTime & 1023u) == 0u
+        && (m_requiredQuit.load() || isTimeUp()
+            || (m_options.smpPromptStop && m_masterDone.load()))) {
         ctx.iterationAborted = true;
         return evaluate(ctx, ply);
     }

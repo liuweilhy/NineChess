@@ -2,7 +2,7 @@
 // 用途：验证"只影响排序/剪枝、不改变搜索结果"的改动（如根节点 PV 排序、
 // mate distance 剪枝）是否真的降了节点数，而不引入对局噪声。
 // 用法: OrderProbe.exe [rule=2] [depth=10] [positions=6] [warmPlies=20] [seed=1] [lmr=1] [pv=1] [equalRow=-1]
-//       [qstrict=1] [ttshallow=1]
+//       [qstrict=1] [ttshallow=1] [ttFlagFix=1] [pvsFix=1] [smpPromptStop=1]
 //       OrderProbeHead.exe（同参）= 同一份探测跑 git HEAD 引擎快照，
 //       两个 exe 的输出逐行对照即得节点/耗时差（2026-10 起免 git stash 重建）。
 //       lmr：lateMoveReductions 开关（0=关）；pv：rootPvOrdering 开关（0=关）；
@@ -10,6 +10,7 @@
 //       useCustomWeights 搜索（等权对照：根分可比，验证无意外价值漂移）。
 //       qstrict/ttshallow：quiescenceStrictCapture / ttMoveFromShallow 开关
 //       （默认 1 = 引擎默认；HEAD 快照自 3b4aeea 起同样含这两个字段，双方同步赋值）。
+//       ttFlagFix/pvsFix/smpPromptStop：WORK 侧三项搜索修正开关（默认 1；HEAD 快照无此字段，忽略）。
 //
 // 关键约束：热身走子必须与"评估函数"无关，否则新旧引擎会走到不同局面，
 // 节点数就不可比。这里不调用搜索，而是直接对"全部可能的命令文本"逐一
@@ -146,8 +147,11 @@ int main(int argc, char** argv)
     const int equalRow = argc > 8 ? std::atoi(argv[8]) : -1;
     const bool qstrict = argc > 9 ? std::atoi(argv[9]) != 0 : true;
     const bool ttshallow = argc > 10 ? std::atoi(argv[10]) != 0 : true;
+    const bool ttFlagFix = argc > 11 ? std::atoi(argv[11]) != 0 : true;
+    const bool pvsFix = argc > 12 ? std::atoi(argv[12]) != 0 : true;
+    const bool smpPromptStop = argc > 13 ? std::atoi(argv[13]) != 0 : true;
     if (positions <= 0 || depth <= 0) {
-        std::printf("usage: OrderProbe.exe [rule0-3] [depth] [positions] [warmPlies] [seed] [lmr] [pv] [equalRow] [qstrict] [ttshallow]\n");
+        std::printf("usage: OrderProbe.exe [rule0-3] [depth] [positions] [warmPlies] [seed] [lmr] [pv] [equalRow] [qstrict] [ttshallow] [ttFlagFix] [pvsFix] [smpPromptStop]\n");
         return 2;
     }
 
@@ -166,11 +170,25 @@ int main(int argc, char** argv)
     // HEAD 快照（3b4aeea 起）同样含这两个字段，双方按相同入参赋值。
     opt.quiescenceStrictCapture = qstrict;
     opt.ttMoveFromShallow = ttshallow;
+#ifndef PROBE_ENGINE_HEAD
+    opt.ttFlagFix = ttFlagFix;
+    opt.pvsFix = pvsFix;
+    opt.smpPromptStop = smpPromptStop;
+#else
+    // HEAD 快照无这三个字段，保持其自身默认配置。
+    (void)ttFlagFix;
+    (void)pvsFix;
+    (void)smpPromptStop;
+#endif
     if (equalRow >= 0 && equalRow < 4) {
         opt.useCustomWeights = true;
         opt.weights = headRowWeights<ProbeEngine>(equalRow);
     }
     searcher.setOptions(opt);
+#ifndef PROBE_ENGINE_HEAD
+    std::printf("  WORK extra switches: ttFlagFix=%d pvsFix=%d smpPromptStop=%d\n",
+        ttFlagFix ? 1 : 0, pvsFix ? 1 : 0, smpPromptStop ? 1 : 0);
+#endif
 
     long long totalNodes = 0;
     long long totalTimeMs = 0;
