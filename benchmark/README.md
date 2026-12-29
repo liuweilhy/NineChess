@@ -24,7 +24,7 @@
   该称谓只在 benchmark 语境内使用（结果报告、索引、与 AI Agent 的对话）；
   源码与算法文档仍称"当前版/新引擎"。
 - **9月版基线（2026-10 起）**：2026-10 冲刺3 期间为提交 `42980e5`（2026-09-18）；
-  **2026-10-30 起刷新为 `78396b4`**（sprint3 定稿提交，即当前 git HEAD）。
+  **2026-10-30 起刷新为 `78396b4`；2026-12-29 固定层数优化轮刷新为 `3b4aeea`**（v2.3，sprint4 定稿提交，含 `qStrict`/`ttShallow` 默认开，本轮作为固定基线）。
   代码级 A/B 一律以**最后一次 git commit** 冻结进 `head_engine/`
   （namespace `nchead`）为基准；工作区候选 = 该基线 + 当轮改动。
 
@@ -51,7 +51,7 @@ benchmark/
 │                                仅宏/命名空间机械改动，零算法改动；其置换表在原码中即被注释停用）
 ├── may_engine/                  2026-05-05 提交 d78811a 源码副本（namespace ncmay 隔离，
 │                                确认单线程、无 SearchOptions）
-├── head_engine/                 git HEAD（2026-10-30 刷新为 78396b4）AI 快照（namespace nchead 隔离，
+├── head_engine/                 git HEAD（2026-12-29 刷新为 3b4aeea）AI 快照（namespace nchead 隔离，
 │                                核心九件套与其余引擎共享同一份；更新方法见「注意事项」）
 ├── bin/                         编译产物（对局驱动 ×4 + 控制台/工具）
 ├── build_*.bat                  自包含构建脚本（MSVC：优先 VS2019 v142，缺失时回退 VS2022 v143；/O2 /utf-8）
@@ -70,7 +70,7 @@ benchmark/
 
 ## 构建与运行
 
-需要 MSVC 工具链：优先 VS2019（v142），未安装时自动回退 VS2022（v143）。每个脚本自包含，可单独执行：
+需要 MSVC 工具链：优先 VS2019（v142），未安装时自动回退 VS2022（v143）。例外：`build_tools.bat` 自 2026-12-29 起改为纯文件系统探测 MSVC/SDK 目录直接设置 `PATH`/`INCLUDE`/`LIB`（不调用 `vcvars64.bat`，避免沙箱/CI 拦截其内部 `reg.exe` 导致 SDK 路径缺失），并使用 `/O2 /GL` + `link /LTCG`。每个脚本自包含，可单独执行：
 
 ```bat
 build_benchmark.bat   &  bin\AIBenchmark.exe
@@ -104,7 +104,7 @@ SearchRegression.exe [快速=0]      搜索语义白盒回归（强制提子静�
                                     等价局面/新开关全搜索烟雾；说明见 AI_ALPHABETA.md §4.4）
 VsHeadCode.exe      [局数/手=20] [深度=10] [种子=1] [线程=8] [单步ms=5000] [步数=80] [ruleLo=0] [ruleHi=3]
                     [newTie=1] [newPv=1] [newHeadRow=0] [var=0] [newLmr=1] [midGap=0]
-                    [parRoot=1] [repLead=0] [flyBehind=-1] [tieGroups=1] [qStrict=0] [ttShallow=0]
+                    [parRoot=1] [repLead=0] [flyBehind=-1] [tieGroups=1] [qStrict=1] [ttShallow=1]
                     代码级对抗：工作区引擎 vs git-HEAD 引擎快照（双方引擎默认配置；
                     开关 = 候选侧消融孔位）。赛制与判读见「AI Agent 对战规范」。
                     var = 候选侧**单列**权重变体（以 HEAD 表行为基底只改一列，用于权重单变量
@@ -113,8 +113,8 @@ VsHeadCode.exe      [局数/手=20] [深度=10] [种子=1] [线程=8] [单步ms=
                     全表与语义见 `vs_head_engine.cpp` 顶部注释。
                     newLmr = LMR 复验窗口（1=全窗复验并跳过 PVS 重搜［当前默认］，
                     0=旧"全深零宽复验 + 全深全窗重搜"）。
-                    qStrict / ttShallow = 强制提子静默语义 / 浅层 TT 排序复用（2026-10 新增，
-                    0 = 旧行为；语义见 AI_ALPHABETA.md §1.3/§1.5）。
+                    qStrict / ttShallow = 强制提子静默语义 / 浅层 TT 排序复用（默认 1 = 引擎默认，
+                    0 = 旧行为；显式传 0 仅用于消融）。2026-12-29 起 benchmark 脚本统一 /GL + link /LTCG。
                     midGap = 全程层（randomPlies 之后）的近似分随机阈值，0=仅精确同分［默认］；
                     2026-10 实测 gap=8 为负资产（和棋 54→107），仅作 A/B 孔位。
                     parRoot = 根随机层等价组并行（1=开［默认］，0=串行）；
@@ -162,11 +162,9 @@ spot_check.py       <棋谱文件> <事件ply> [深度=12] [第二深度=0]（py
                                                   # "namespace nchead {"，文件尾加 "} // namespace nchead"
   git show HEAD:NineChess/src/ninechess_ai_ab.cpp \
     | 同上（在 `#include <vector>` 后插入命名空间）
-  rm benchmark/obj/head/*.obj   # 必须删缓存（build_tools.bat 按文件名判断是否重编）
+  # build_tools.bat 自 2026-12-29 起每次强制重编 obj/new 与 obj/head，无需再手动删 obj
   ```
-- **构建脚本的缓存门只检查 `obj\new\ninechess.obj`**：改过 `ninechess_ai_ab.cpp` 后若
-  九件套 obj 留存，链接会拿到旧 ai_ab.obj（症状：LNK2019 找不到 s_evalWeightsPerRule，
-  显示为指针类型）。改引擎后先 `rm benchmark/obj/new/*.obj` 再重建。
+- `build_tools.bat` 统一使用 `/O2 /GL` 编译、`link /LTCG` 链接；HEAD 快照与候选使用完全相同的编译参数。
 
 ### 赛制（硬性）
 
@@ -179,7 +177,7 @@ spot_check.py       <棋谱文件> <事件ply> [深度=12] [第二深度=0]（py
   （驱动按 `seed + 局号*2 + 1/2` 生成），实例按局新建、逐局清空置换表。
 - 驱动：`bin\VsHeadCode.exe 20 10 <seed> 8 5000 80 <ruleLo> <ruleHi>
   [newTie=1] [newPv=1] [newHeadRow=0] [var=0] [newLmr=1] [midGap=0]
-  [parRoot=1] [repLead=0] [flyBehind=-1] [tieGroups=1] [qStrict=0] [ttShallow=0]`
+  [parRoot=1] [repLead=0] [flyBehind=-1] [tieGroups=1] [qStrict=1] [ttShallow=1]`
   （尾部开关是候选侧的消融孔位，默认=引擎默认；`newHeadRow=1` 强制候选用
   HEAD 权重行，用于把权重变量隔离出搜索差异。2026-10 被否决的空着/MDP/IIR
   实验代码已整体移除，不再提供开关；历史臂复现见 sprint2 报告）。
