@@ -12,6 +12,7 @@
 #include <QMap>
 #include <QList>
 #include <QVector>
+#include <QSet>
 #include <QSoundEffect>
 #include <QTextStream>
 #include <QStringListModel>
@@ -99,6 +100,7 @@ private:
         NewGame,
         Choose,
         Place,
+        Move,
         Capture,
         GameOver,
         Warning
@@ -135,6 +137,7 @@ private:
     void playActionSound(SoundAction action, bool succeeded = true,
         uint16_t previousStatus = 0, int32_t previousSelectedPos = -1,
         const NineChess* chess = nullptr);
+    void scheduleSoundWhenReady(const QString &soundKey, QSoundEffect *effect);
     void syncManualListFromChess();
     void syncAiState();
     void emitPieceCountsChanged(const NineChess* chess = nullptr);
@@ -193,6 +196,11 @@ private:
     QString message;
     QStringListModel manualListModel;
     QMap<QString, QSoundEffect*> soundCache;
+    // 每种音效的小型实例池（首个元素即 soundCache 中的主实例）与轮换游标
+    QMap<QString, QVector<QSoundEffect*>> soundPools;
+    QMap<QString, int> soundPoolCursor;
+    // 已登记“加载完成后补播”的音效 key，同一 key 同时最多只挂一个补播
+    QSet<QString> pendingSoundKeys;
     AiDispatchState aiDispatch1;
     AiDispatchState aiDispatch2;
     uint64_t gameStateRevision = 0;

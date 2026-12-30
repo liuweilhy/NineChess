@@ -26,6 +26,10 @@ namespace {
 constexpr int kPieceInHand = -1;
 constexpr int kPieceCaptured = -2;
 constexpr int kPieceUnassigned = -3;
+// 每种音效预加载的实例数：短音效连发时交替使用，避免同一实例被重复 play() 打断
+constexpr int kSoundPoolSize = 3;
+// 音效异步加载的补播最长等待时间（超时后自动放弃，避免无限挂起）
+constexpr int kSoundLoadTimeoutMS = 1000;
 
 QVector<int> collectBoardPositions(uint32_t boardMask)
 {
@@ -200,27 +204,25 @@ GameController::GameController(GameScene &scene, QObject *parent) : QObject(pare
     // 区别在于，view中的背景不随视图变换而变换，scene中的背景随视图变换而变换
     //scene.setBackgroundBrush(QPixmap(":/image/resources/image/background.png"));
 
-    // 音频缓存
-    soundCache["capture"] = new QSoundEffect();
-    soundCache["choose"] = new QSoundEffect();
-    soundCache["drog"] = new QSoundEffect();
-    soundCache["forbidden"] = new QSoundEffect();
-    soundCache["loss"] = new QSoundEffect();
-    soundCache["move"] = new QSoundEffect();
-    soundCache["newgame"] = new QSoundEffect();
-    soundCache["remove"] = new QSoundEffect();
-    soundCache["warning"] = new QSoundEffect();
-    soundCache["win"] = new QSoundEffect();
-    soundCache["capture"]->setSource(QUrl("qrc:/sound/resources/sound/capture.wav"));
-    soundCache["choose"]->setSource(QUrl("qrc:/sound/resources/sound/choose.wav"));
-    soundCache["drog"]->setSource(QUrl("qrc:/sound/resources/sound/drog.wav"));
-    soundCache["forbidden"]->setSource(QUrl("qrc:/sound/resources/sound/forbidden.wav"));
-    soundCache["loss"]->setSource(QUrl("qrc:/sound/resources/sound/loss.wav"));
-    soundCache["move"]->setSource(QUrl("qrc:/sound/resources/sound/move.wav"));
-    soundCache["newgame"]->setSource(QUrl("qrc:/sound/resources/sound/newgame.wav"));
-    soundCache["remove"]->setSource(QUrl("qrc:/sound/resources/sound/remove.wav"));
-    soundCache["warning"]->setSource(QUrl("qrc:/sound/resources/sound/warning.wav"));
-    soundCache["win"]->setSource(QUrl("qrc:/sound/resources/sound/win.wav"));
+    // 音频缓存：每种音效预创建 kSoundPoolSize 个实例组成轮换池（主实例同时放入 soundCache）。
+    // 所有 QSoundEffect 均以 this 为父对象，析构时由 Qt 自动回收。
+    const QStringList soundKeys = {
+        "capture", "choose", "drog", "forbidden", "loss",
+        "move", "newgame", "remove", "warning", "win"
+    };
+    for (const QString &key : soundKeys) {
+        QVector<QSoundEffect*> pool;
+        pool.reserve(kSoundPoolSize);
+        for (int i = 0; i < kSoundPoolSize; ++i) {
+            QSoundEffect *effect = new QSoundEffect(this);
+            effect->setSource(QUrl(QStringLiteral("qrc:/sound/resources/sound/%1.wav").arg(key)));
+            pool.append(effect);
+            if (i == 0)
+                soundCache[key] = effect;
+        }
+        soundPools[key] = pool;
+        soundPoolCursor[key] = 0;
+    }
 
     gameReset();
 
@@ -951,6 +953,17 @@ void GameController::setAnimation(bool arg)
 void GameController::setSound(bool arg)
 {
     hasSound = arg;
+    if (!arg) {
+        // 关闭音效时取消尚未就绪的补播，并立即停止正在播放的声音
+        pendingSoundKeys.clear();
+        const auto pools = soundPools.values();
+        for (const QVector<QSoundEffect*> &pool : pools) {
+            for (QSoundEffect *effect : pool) {
+                if (effect)
+                    effect->stop();
+            }
+        }
+    }
 }
 
 // 播放指定音效
@@ -959,7 +972,74 @@ void GameController::playSound(const QString &soundPath)
     if (!hasSound || !soundCache.contains(soundPath))
         return;
 
-    soundCache[soundPath]->play();
+    QVector<QSoundEffect*> pool = soundPools.value(soundPath);
+    if (pool.isEmpty())
+        pool.append(soundCache.value(soundPath));
+
+    const int count = pool.size();
+    if (count <= 0)
+        return;
+
+    const int start = soundPoolCursor.value(soundPath, 0) % count;
+
+    // 1. 优先选择空闲且已加载完成的实例，避免同一实例播放中被再次 play() 打断
+    for (int i = 0; i < count; ++i) {
+        const int index = (start + i) % count;
+        QSoundEffect *effect = pool.at(index);
+        if (effect && !effect->isPlaying() && effect->status() == QSoundEffect::Ready) {
+            soundPoolCursor[soundPath] = (index + 1) % count;
+            effect->play();
+            return;
+        }
+    }
+
+    // 2. 实例仍在异步加载：QSoundEffect 对未就绪实例直接 play() 会被静默丢弃，
+    //    改为登记一次“就绪后补播”
+    for (QSoundEffect *effect : pool) {
+        if (effect && effect->status() == QSoundEffect::Loading) {
+            scheduleSoundWhenReady(soundPath, effect);
+            return;
+        }
+    }
+
+    // 3. 池内实例全部忙碌（极密集连发）：轮换一个就绪实例重播，保证本次操作仍有声音反馈
+    QSoundEffect *effect = pool.at(start);
+    if (effect && effect->status() == QSoundEffect::Ready) {
+        soundPoolCursor[soundPath] = (start + 1) % count;
+        effect->stop();
+        effect->play();
+    }
+}
+
+void GameController::scheduleSoundWhenReady(const QString &soundKey, QSoundEffect *effect)
+{
+    if (!effect || pendingSoundKeys.contains(soundKey))
+        return;
+
+    pendingSoundKeys.insert(soundKey);
+    // guard 作为信号连接上下文与超时定时器的父对象：处理结束后自毁并自动断开连接。
+    // 若 GameController 先行析构，guard 作为子对象一并销毁，不会留下悬空回调。
+    QObject *guard = new QObject(this);
+    QTimer *timeoutTimer = new QTimer(guard);
+    timeoutTimer->setSingleShot(true);
+
+    connect(effect, &QSoundEffect::statusChanged, guard,
+        [this, soundKey, effect, guard]() {
+            if (effect->status() != QSoundEffect::Ready)
+                return;
+            // remove 返回 false 说明已被超时或前一次回调消费掉，不再补播
+            if (pendingSoundKeys.remove(soundKey) && hasSound)
+                effect->play();
+            guard->deleteLater();
+        });
+
+    connect(timeoutTimer, &QTimer::timeout, guard,
+        [this, soundKey, guard]() {
+            pendingSoundKeys.remove(soundKey);
+            guard->deleteLater();
+        });
+
+    timeoutTimer->start(kSoundLoadTimeoutMS);
 }
 
 // ==================== 视图变换 ====================
@@ -1424,7 +1504,7 @@ GameController::SoundAction GameController::soundActionFromCommand(const QString
             : SoundAction::Capture;
     }
     if (trimmed.contains("->")) {
-        return SoundAction::Place;
+        return SoundAction::Move;
     }
 
     const uint16_t previousAction = previousStatus
@@ -1444,6 +1524,7 @@ void GameController::playActionSound(SoundAction action, bool succeeded,
     if (chess == nullptr) {
         chess = &(this->chess);
     }
+    Q_UNUSED(previousSelectedPos);
 
     QString sound;
     if (action == SoundAction::Warning) {
@@ -1481,22 +1562,27 @@ void GameController::playActionSound(SoundAction action, bool succeeded,
         {
             const uint16_t previousPhase = previousStatus
                 & (NineChess::GAME_OPENING | NineChess::GAME_MID | NineChess::GAME_OVER);
-            const uint16_t previousAction = previousStatus
-                & (NineChess::ACTION_CHOOSE | NineChess::ACTION_PLACE | NineChess::ACTION_CAPTURE);
             if (chess->getAction() == NineChess::ACTION_CAPTURE) {
                 sound = "capture";
             }
-            else if (previousPhase == NineChess::GAME_MID
-                && previousAction == NineChess::ACTION_PLACE
-                && chess->getAction() == NineChess::ACTION_PLACE
-                && chess->getCurrentPos() != previousSelectedPos) {
-                sound = "choose";
+            else if (previousPhase == NineChess::GAME_MID) {
+                // 中局执行到 place 说明之前处于 ACTION_PLACE（已选子）状态，本次落点是走子而非开局摆子
+                sound = "move";
             }
             else {
                 sound = "drog";
             }
             break;
         }
+
+        case SoundAction::Move:
+            if (chess->getAction() == NineChess::ACTION_CAPTURE) {
+                sound = "capture";
+            }
+            else {
+                sound = "move";
+            }
+            break;
 
         case SoundAction::Capture:
             sound = "remove";
