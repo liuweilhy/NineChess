@@ -40,7 +40,7 @@ namespace {
 using NewEngine = NineChess_AI_AB;
 using HeadEngine = nchead::NineChess_AI_AB;
 
-// git HEAD（78396b4，sprint3 定稿；数值与 42980e5 相同）的 s_evalWeightsPerRule 四行；
+// git HEAD（3b4aeea；权重数值与 78396b4 / 42980e5 相同）的 s_evalWeightsPerRule 四行；
 // newHeadRow=1 时让 NEW 侧以 useCustomWeights 套用同表，使双方权重逐列一致（隔离权重变量）。
 const int32_t kHeadWeightRows[4][13] = {
     /* 0 */ { 128, 160, 180, 64, 128, 180, 64, 10, 160, 180, 180, 400, 0 },

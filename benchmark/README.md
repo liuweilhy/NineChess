@@ -4,7 +4,13 @@
 纯命令流格式（UTF-8 无 BOM，首行 `r<规则>s<限步>t0`，0-based 坐标），可在
 `NineChessConsole` / GUI 中直接回放。
 
-> **当前状态（2026-10-30，sprint4）**：基线刷新为 `78396b4`。两项白盒定位的搜索
+> **最新定稿（2026-12-30，固定层数优化轮）**：基线固定为 `3b4aeea`（`head_engine/` 已于 2026-12-29 从 `78396b4` 刷新到此）。
+> 不改思考层数/限时策略：纯提速简化批 A 让搜索行为逐位不变而单线程纯代码 NPS **+20.8%~+40%**、多线程 **+16%~+37%**；
+> 搜索行为修正经合并初筛→开关 isolate→组合/样本外复现后，**只默认开启 `pvsFix`**（6 种子 960 局 `332:290:338`，
+> 决胜净 **+42/622**，规则0 +38/152，三个独立 2 种子块全正；对局 NPS 较 HEAD **+26.6%**）；`ttFlagFix`/`smpPromptStop` 默认关。
+> 详见 `results/fixeddepth_2026-12/REPORT.md` 与 `results/RESULTS_INDEX.md` 第十四节。构建侧 `build_tools.bat` 与 MSBuild Release 已启用 `/GL`+`/LTCG`。
+
+> **此前状态（2026-10-30，sprint4）**：基线刷新为 `78396b4`。两项白盒定位的搜索
 > 改动定稿默认开：浅 TT 排序复用 `ttMoveFromShallow`（两种子 **+34/204** 决胜，
 > 四规则全非负）、强制提子静默语义修正 `quiescenceStrictCapture`（**+8/194**，
 > 强度中性、按正确性采纳）；组合确认 **+29/199**，换种子 3/4 复核 **+43/185**，
@@ -94,17 +100,19 @@ AIBenchmarkSelf.exe [起始规则] [结束规则] [每规则局数] [深度] [�
                     当前引擎自对弈（两侧独立AI实例/置换表/种子）；随机/评估参数一律用引擎默认
 DepthProbe.exe      [规则] [棋谱文件] [前缀命令数]
 OrderProbe.exe      [规则=2] [深度=10] [局面数=6] [热身步数=20] [种子=1] [lmr] [pv] [equalRow]
-                    [qstrict=0] [ttshallow=0]
+                    [qstrict=1] [ttshallow=1] [ttFlagFix=0] [pvsFix=1] [smpPromptStop=0]
                     固定局面下的确定性节点/耗时对照（单线程、无随机），用于验证排序/剪枝改动；
                     lmr=0 关 LMR，pv=0 关根 PV 排序，
                     equalRow>=0 = 双方按 HEAD 权重表行（等权对照），
-                    qstrict/ttshallow = WORK 引擎的两个新开关（HEAD 快照无此字段）
+                    qstrict/ttshallow 默认 1（HEAD 快照自 3b4aeea 起含此二字段，双方同步赋值）；
+                    ttFlagFix/pvsFix/smpPromptStop 为 WORK 侧开关（默认 0/1/0 = 当前引擎默认）
 OrderProbeHead.exe  （同参）       同一探测跑 git-HEAD 引擎快照；两 exe 输出逐行对照即节点/耗时差
 SearchRegression.exe [快速=0]      搜索语义白盒回归（强制提子静默语义/浅 TT 排序复用/根随机与
                                     等价局面/新开关全搜索烟雾；说明见 AI_ALPHABETA.md §4.4）
 VsHeadCode.exe      [局数/手=20] [深度=10] [种子=1] [线程=8] [单步ms=5000] [步数=80] [ruleLo=0] [ruleHi=3]
                     [newTie=1] [newPv=1] [newHeadRow=0] [var=0] [newLmr=1] [midGap=0]
                     [parRoot=1] [repLead=0] [flyBehind=-1] [tieGroups=1] [qStrict=1] [ttShallow=1]
+                    [ttFlagFix=0] [pvsFix=1] [smpPromptStop=0]
                     代码级对抗：工作区引擎 vs git-HEAD 引擎快照（双方引擎默认配置；
                     开关 = 候选侧消融孔位）。赛制与判读见「AI Agent 对战规范」。
                     var = 候选侧**单列**权重变体（以 HEAD 表行为基底只改一列，用于权重单变量
@@ -115,6 +123,8 @@ VsHeadCode.exe      [局数/手=20] [深度=10] [种子=1] [线程=8] [单步ms=
                     0=旧"全深零宽复验 + 全深全窗重搜"）。
                     qStrict / ttShallow = 强制提子静默语义 / 浅层 TT 排序复用（默认 1 = 引擎默认，
                     0 = 旧行为；显式传 0 仅用于消融）。2026-12-29 起 benchmark 脚本统一 /GL + link /LTCG。
+                    ttFlagFix / pvsFix / smpPromptStop = 2026-12 固定层数三个搜索开关（默认 0/1/0 = 引擎默认；
+                    只作用于候选侧，HEAD 快照无此字段）。
                     midGap = 全程层（randomPlies 之后）的近似分随机阈值，0=仅精确同分［默认］；
                     2026-10 实测 gap=8 为负资产（和棋 54→107），仅作 A/B 孔位。
                     parRoot = 根随机层等价组并行（1=开［默认］，0=串行）；
@@ -177,7 +187,8 @@ spot_check.py       <棋谱文件> <事件ply> [深度=12] [第二深度=0]（py
   （驱动按 `seed + 局号*2 + 1/2` 生成），实例按局新建、逐局清空置换表。
 - 驱动：`bin\VsHeadCode.exe 20 10 <seed> 8 5000 80 <ruleLo> <ruleHi>
   [newTie=1] [newPv=1] [newHeadRow=0] [var=0] [newLmr=1] [midGap=0]
-  [parRoot=1] [repLead=0] [flyBehind=-1] [tieGroups=1] [qStrict=1] [ttShallow=1]`
+  [parRoot=1] [repLead=0] [flyBehind=-1] [tieGroups=1] [qStrict=1] [ttShallow=1]
+  [ttFlagFix=0] [pvsFix=1] [smpPromptStop=0]`
   （尾部开关是候选侧的消融孔位，默认=引擎默认；`newHeadRow=1` 强制候选用
   HEAD 权重行，用于把权重变量隔离出搜索差异。2026-10 被否决的空着/MDP/IIR
   实验代码已整体移除，不再提供开关；历史臂复现见 sprint2 报告）。
@@ -218,6 +229,9 @@ spot_check.py       <棋谱文件> <事件ply> [深度=12] [第二深度=0]（py
 
 ### 保留的收益（已并入默认）
 
+- **PVS 覆盖修正 `pvsFix`**（2026-12-30 固定层数轮，默认开）：非根 PVS 允许单侧无界窗口、根节点非首走法零宽试探；
+  6 种子 960 局对 `3b4aeea` `332:290:338`（+42/622 决胜，规则0 +38/152，三个独立 2 种子块全正），8 线程 NPS +26.6%。
+  注意 `smpPromptStop` 虽单臂中性，但与 `pvsFix` 同开为负交互（−5/427、超时 5→18），故保持默认关；`ttFlagFix` −17/209 默认关。
 - **根节点 PV 排序**（sprint1 B1）：aspiration 首搜落到上一迭代最优点，省放宽重搜；消融对照无负效应。
 - **两层根随机**（2026-10 重构）：开局层 = 分差 ≤ gap 走法 softmax 随机；全程层（randomPlies
   之后）= **精确同分走法（含 16 视角对称等价着法）均匀随机**——组内（等价）零强度损失，
@@ -243,6 +257,7 @@ spot_check.py       <棋谱文件> <事件ply> [深度=12] [第二深度=0]（py
 | 9月版自对弈（规则0） | 规则0×20局，深度10·8线程，5s/步，80步判和，默认随机 | 先手8:后手4:和8（12决胜局先手占67%，约1.2σ） |
 | **冲刺2 定稿 vs HEAD 引擎快照（代码级）** | 4规则×先后手各20局，d10·8线程·5s/步·80步，双方引擎默认 | **54:37:69 噪声带内持平**（四项教科书剪枝被实证否决，见「AI Agent 对战规范」） |
 | **sprint4 定稿（两项新开关）vs HEAD=78396b4（代码级）** | 同上赛制，两种子 320 局/组合 | qStrict +8/194（中性，按正确性采纳）；**ttShallow +34/204（方向一致）**；组合 +29/199，种子 3/4 复核 +43/185，**四种子合并 +72/384**（见 `results/sprint4_2026-10/`） |
+| **2026-12 固定层数轮 `pvsFix` 单开 vs HEAD=3b4aeea（代码级）** | 同上赛制，6 种子 960 局（决胜 622 局） | **`332:290:338`（+42/622 决胜）**，规则0 +38/152、规则1 +4、规则2 +9、规则3 −9；三个 2 种子块全正（+13/+18/+11）；NPS +26.6%。批 A 纯重构另使单线程 NPS +20.8%~+40%（节点/分值逐位不变）。见 `results/fixeddepth_2026-12/REPORT.md` |
 | **2026-10 工作区 vs 42980e5（代码级）** | 4规则×20局/边×3样本，d10·8线程·5s/步·80步 | **165:146:169（+19/311 决胜，≈1.1σ）**；规则2 +19/73 最稳，规则1 −16/112 弱项（见 `results/sprint3_2026-10/`） |
 
 ## 关键结论

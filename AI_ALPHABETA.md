@@ -9,7 +9,22 @@
 **目录**：§0 当前状态 · §1 算法概述 · §2 参数手册 · §3 关闭/默认语义 · §4 调节入口 ·
 §5 A/B 方法学 · §6 已知弱点与优化方向 · §7 代码索引
 
-## 0. 当前状态（2026-10-20）
+## 0. 当前状态
+
+**2026-12-30 固定层数优化轮（当前最新定稿）**：
+
+- **前提**：不改思考层数与限时策略（`depth`/`dynamicDepth`/`timeLimitMs` 语义与默认值均不变）。
+- **基线**：`benchmark/head_engine/` 刷新为提交 `3b4aeea`（sprint4 定稿，含 `qStrict`/`ttShallow` 默认开）并作为本轮固定基线。
+- **已采纳（默认开）**：**PVS 覆盖修正 `pvsFix=true`**——非根 PVS 允许单侧无穷边界（`alpha+1<beta`），根节点非首走法零宽试探+落窗重搜。
+  对固定基线 6 种子（960 局，规范 d10/dynOff/8线程/5s/80步）`332:290:338`（**决胜净 +42/622**，约 1.68σ），
+  三个独立 2 种子块全部为正（+13/+18/+11），规则0 +38/152、规则1 +4、规则2 +9、规则3 −9/109（噪声）；8 线程 NPS +26.6%。
+- **已验证默认关（保留开关）**：`ttFlagFix`（修入库 flag 窗口误标，白盒可复现 22/247→0/284，但对战 −17/209 无正向）、
+  `smpPromptStop`（Lazy SMP 及时收尾，修复 `m_masterDone` 复位泄漏后单臂中性 −4/214，但与 `pvsFix` 同开 −5/427 且超时 5→18，负交互默认关）。
+- **纯提速/简化批 A（行为逐位不变）**：终局快路径去字符串堆分配、哈希/对称查表化（key 值逐位不变）、`MoveList` 256→64、
+  本地统计去原子、`evaluate` 点位价值闭式化、`applyExactRootScoring` 去重与上下文复用等——单线程纯代码 NPS **+20.8%~+40%**（48 局面节点/估值/PV 与基线逐位一致），多线程 NPS **+16%~+37%**。
+- **详细报告**：`benchmark/results/fixeddepth_2026-12/REPORT.md`（含合并负、isolate、交互负与样本外复现完整证据链）。
+
+**2026-10-20 sprint3 历史记录**（当时基线 `42980e5`，随后 sprint4 已并入 `ttMoveFromShallow`/`quiescenceStrictCapture`）：
 
 - **基线**：提交 `42980e5`（2026-09-18，即 `benchmark/head_engine/` 快照）。
 - **已采纳**：LMR 全窗复验合并（`lmrFullWindowVerification`，默认开）、根走法等价类分组、
@@ -28,7 +43,7 @@
 
 ```
 setChess(根局面)
-  ├─ 快照：对称变换表 build、点位价值表（穿线数）、真实历史轨迹 realTrail（≤10 条，回放命令历史）
+  ├─ 快照：对称变换表 build（按几何线数缓存，同规则后续 setChess 直接复用）、点位价值表与字节查表、真实历史轨迹 realTrail
   ├─ refreshWeights()：按规则取 s_evalWeightsPerRule 行，再用 SearchOptions 覆盖项修订
   └─ 剥离搜索副本中的命令历史（避免每次迭代每线程深拷贝整局命令串）
 alphaBetaPruning(depth)
@@ -93,8 +108,12 @@ best，仅在无合法提子时回退静态评估（合法局面不可达，防�
     成立），避免 ±INF 入库污染置换表。
   - 实测（固定深度 12、单线程、同局面）：中局节点 −46~50%、NPS +20~69%
     （叠加单遍估值与静默战术生成的提速），同深度耗时约减半。
-- **PVS**（`pvSearch`，默认开）：非首走法先以零宽窗口试探，落回窗口内才全窗口重搜。
-  实测开局节点 -28%，中局收益小。
+- **PVS**（`pvSearch` 默认开；覆盖修正 `pvsFix` **2026-12-30 起默认开**）：非首走法先零宽试探，落回窗口内才全窗口重搜。
+  - 旧行为（`pvsFix=false`）：仅非根节点且 `alpha > -INF && beta < INF` 双侧有限时才零宽试探，根节点不做 PVS（全走 `[alpha,beta]` 宽搜）。
+    这导致第 1/2 轮迭代与全窗重搜中大量一侧无界节点**完全没有 PVS**（历史"开局节点 -28%"只在窄窗场景成立）。
+  - 新行为（`pvsFix=true`）：非根节点只要 `alpha + 1 < beta` 即做零宽试探；根节点 `i>0` 先零宽试探
+    （maximizer `[alpha, alpha+1]`、minimizer `[beta-1, beta]`），`alpha < value < beta` 时以当前 `(alpha, beta)` 全窗重搜。
+    `pvSearch=false` 时 `pvsFix` 不生效（白盒验证与旧行为逐位等价）。LMR 的 `value > alpha` 触发条件不受影响。
 - **强制提子延伸**（`forcedExtension`，默认开）：走子成三后走子方被迫提子，该强制节点深度
   不减 1；只在浅层（depth ≤ 2，写死）延伸，深层地平线由静默搜索兜底。实测中局固定深度 10
   节点 +40%，换取战术链在主搜索内算清。
@@ -187,6 +206,10 @@ best，仅在无合法提子时回退静态评估（合法局面不可达，防�
   （恒偏乐观 ply 差，扰乱引擎在多杀着线间的取舍）。入库时换算为"距本节点的
   相对距离"（+ply），命中时再换算回绝对距离（-ply）。
 - 桶内替换：同键"深度大的覆盖，浅的只刷新代数"；跨键冲突淘汰"世代更老 > 深度更浅"者。
+- **入库 flag 窗口（`ttFlagFix`，默认 false）**：`true` 时以 `probeTransposition` 收紧后的实际搜索窗口判定
+  `EXACT/UPPER/LOWER`；`false`（当前默认）沿用旧行为（探表前窗口），在窗口被 TT 收紧但未截断时可能把界值误标 `TT_EXACT`
+  （白盒 247 例收紧样本复现 22 例误标，修复后 284 例 0 违规）。尽管语义修正成立，4 规则合并无正向（2 种子 `96:113:111`，−17/209），
+  按强度实证默认关，开关保留供后续重试。
 
 ### 1.6 增量普通哈希（编号规则）
 
@@ -217,8 +240,10 @@ best，仅在无合法提子时回退静态评估（合法局面不可达，防�
   实测：开局 canonical 比不规范化快 2.3 倍；中局全对称每节点慢约 4 倍，故默认只规范化开局。
 - **成本**：`viewHash()` 全程栈上计算——位棋盘映射是逐位单射变换
   （`mapBoard(a) & mapBoard(b) == mapBoard(a & b)`），层项/历史项直接用组件函数合成，
-  不再构造带 `millHistory` 的临时 `ChessData`（旧实现编号规则每视角一次堆分配，canonical
-  模式每节点 16 次）。实测开局空盘 NPS 累计提升约 40%；与全量重算逐位一致。
+  不再构造带 `millHistory` 的临时 `ChessData`。2026-12 批 A 进一步改为：`build` 按几何线数缓存（同规则不重复建表）、
+  `mapBoard` 用 `boardLut[3][256]` 三次查表、`hashLiteBoards` 直接算 lite 基哈希（无需临时 `ChessData`）、
+  `millHistory` 项查进程级堆上单例 `historyTable`（预计算 `hardHashHistoryTerm(mapMillKey(k, view))`）。
+  全部改动**视角哈希与 canonical key 值逐位不变**（2 万局面 × 16 视角含长 `millHistory` 对拍验证），只省计算。
 
 ### 1.8 估值（`evaluate()`）
 
@@ -227,7 +252,10 @@ best，仅在无合法提子时回退静态评估（合法局面不可达，防�
 更大差异化，A/B 后回退，见 §2.5）。热路径：可提三连/活二
 **单遍线扫描同时算齐双方**（`countMillsBothSides`，旧实现每方各扫一遍全部连线），
 位棋盘/占用掩码每节点算一次共享；插桩实测评估占搜索时间中局约 22%、开局 6~7%。
-胜负分 ±30000（按 ply 衰减），边界 ±32000，`clampScore` 收敛。注意：编号规则下可提三连
+胜负分 ±30000（按 ply 衰减），边界 ±32000，`clampScore` 收敛。
+（2026-12 批 A 等价提速：直线规则 0/2/3 每点恒 2 线，`pointValueDiff` 直接用 `2*onBoardDiff` 不再逐子查点累加；
+斜线规则 `countPointValue` 用 256 项字节查表；`onBoard`/`inHand` 计数复用，均与原整数结果逐位一致，`EvalProbe` 验证。）
+注意：编号规则下可提三连
 已剔除 millHistory 中已登记项（估值与排序同步生效）——该口径对规则 2 结构性恒 0。
 `evaluate()` 另有带机动性输出的重载，供浅层剪枝的困毙/被闷守卫使用（仅中局阶段非零）。
 
@@ -329,6 +357,7 @@ EvalAbRow 80 局对照后回退（见 §2.5）。
   迭代的根走法分数（换成根方视角）降序，同分再按对称等价类分组 + 静态键。2026-09-13
   移除的是"最佳走法 +20000 置顶"（会强制平局时永远沿用上一迭代走法），而排序不参与
   选择，随机性仍由 `applyExactRootScoring` 在打分后独立完成，两者不冲突。
+- 走法缓存 `MoveList` 容量上限 `MAX_COUNT = 64`（2026-12 由 256 收紧：飞子 ≤3 子时最多 3×21=63 步，其余类型 ≤48 步，足够容纳且不截断）。
 - `orderKey` 每走法只算一次：完整键（静态启发 + TT/杀手/历史加成，int32）先写回
   `Move.order`（已从 int16 扩为 int32）再纯整数排序（此前 std::sort 每次比较重算两个 key，
   实测开局 NPS +6%）。
@@ -347,6 +376,10 @@ N 线程各自独立跑同一套迭代加深，共享本实例的分片置换表
 8 线程 13.9~14.3M、14 线程 13.3~15.6M——**超过物理核数的线程数没有可测收益**。
 `defaultThreadCount()` 按逻辑核数推导（本机给 14）属于过度配置；建议按物理核数推导
 （并留 1~2 核给界面），既不损失搜索速度，也减少与 UI 的争抢。
+**`smpPromptStop`（2026-12 新增，默认关）**：`true` 时 worker 在 `search/quiescence` 节流检查与根循环同步检查 `m_masterDone`，
+主线程完成迭代加深后立即停止必然不被采用的在飞尾活。注意实现必须保证 Lazy SMP `join()` 后与 `applyExactRootScoring` 入口
+将 `m_masterDone` 复位为 `false`（否则根随机精确打分的组搜索也会在中途被节流中止，导致候选组被筛光/筛偏）。
+修复后单臂强度中性（105:109:106，−4/214，0 超时），但与 `pvsFix` 同开净 −5/427 且 NEW 超时 0→18，故默认关。
 
 ## 2. 参数手册
 
@@ -379,7 +412,10 @@ bool 开关均为"量值写死、只能开/关"，内部阈值见备注（详见
 | 参数 | 类型 | 默认值 | 取值范围 | 作用域 | 作用 | 备注 |
 |---|---|---|---|---|---|---|
 | `aspirationWindows` | bool | true | on/off | 每次搜索 | 根窗口收窄，失败渐进放宽 | 内部写死：depth≥3 才启用、Δ=300、失败 ×3；实测省约 0.3% 节点 |
-| `pvSearch` | bool | true | on/off | 每次搜索 | PVS 零宽试探，失败高才重搜 | 开局节点 -28%；**Console `search` 命令默认 0（关），与引擎默认不一致** |
+| `pvSearch` | bool | true | on/off | 每次搜索 | PVS 零宽试探总开关 | **Console `search` 命令默认 0（关），与引擎默认不一致**；`pvsFix` 仅在 `pvSearch=true` 时生效 |
+| `pvsFix` | bool | **true（2026-12-30 定稿）** | on/off（VsHeadCode 参数22 / OrderProbe 参数12） | 每次搜索 | 非根 PVS 允许单侧无界窗口（`alpha+1<beta`）+ 根节点零宽 PVS | 6 种子 960 局 vs `3b4aeea`：`332:290:338`（+42/622 决胜，规则0 +38/152）；false = 旧双侧有界非根 PVS、根全窗搜；不动 LMR 触发 |
+| `ttFlagFix` | bool | **false（默认关，开关保留）** | on/off（VsHeadCode 参数21 / OrderProbe 参数11） | 每次搜索 | TT 入库 flag 按探表后窗口判定 | 白盒消除 22/247 误标（新 0/284）；A/B −17/209 无正向，默认关 |
+| `smpPromptStop` | bool | **false（默认关，开关保留）** | on/off（VsHeadCode 参数23） | 每次搜索 | Lazy SMP worker 节流同步检查 `m_masterDone` 及时收尾 | 单臂 −4/214 中性；与 `pvsFix` 同开 −5/427、超时 5→18 负交互 → 默认关 |
 | `quiescenceSearch` | bool | true | on/off | 每次搜索 | 深度 0 静默扩展成三/提子链 | 上限 12 层写死；**Console `search` 命令默认 0（关），与引擎默认不一致** |
 | `quiescenceStrictCapture` | bool | **true（2026-10 sprint4 定稿）** | on/off（VsHeadCode 的 `qStrict`） | 每次搜索 | 强制提子静默节点不做 stand-pat（必须搜实际提子） | 旧行为允许"不提子"的静态截断（非法停着）；强度 320 局 +8/194 中性，按正确性采纳 |
 | `ttMoveFromShallow` | bool | **true（2026-10 sprint4 定稿）** | on/off（VsHeadCode 的 `ttShallow`） | 每次搜索 | 浅层 TT 条目仍解出最佳走法作排序提示 | 分值/窗口语义不变；强度 320 局两种子 +34/204（方向一致）；节点规则2 −38% 只影响耗时 |
@@ -562,6 +598,7 @@ TT 容量曾试 4M 扩容（等时节点收益明确），未经强度消融验�
 | `kMaxPly` | 64 | `ninechess_ai_ab.h`（`kMaxPly`） | 搜索/迭代层数天花板 |
 | `kRepetitionMaxPly` | 10 | `ninechess_ai_ab.h`（`kRepetitionMaxPly`） | 重复惩罚生效层窗口 |
 | `kMaxQuiescenceDepth` | 12 | `ninechess_ai_ab.h`（`kMaxQuiescenceDepth`） | 静默搜索深度上限 |
+| `MoveList::MAX_COUNT` | 64 | `ninechess_ai_ab.h` | 单节点走法缓存上限（理论最大走法数 63，不再截断） |
 | TT 几何 | 256 分片 × 2048 桶 × 2 槽 = 1M 条，槽 16B/桶 32B | `TTStore::BUCKET_COUNT` | 容量与布局固定（2026-10 复测 4M 在当前 d10 画像无差异，见 §6） |
 | 胜负分 ply 换算 | \|value\| > `WIN_SCORE - kMaxPly`(29936) 时入库 +ply / 命中 −ply | `probe/storeTransposition` | mate 距离的 TT 相对化 |
 | 浅层剪枝裕度 | RFC：depth1=400 / depth2=700；futility：depth1=400 | `search` | 见 §1.4；守卫：提子不剪、机动性 ≤2 不剪、打三棋开局末期不剪 |
@@ -645,20 +682,23 @@ TT 容量曾试 4M 扩容（等时节点收益明确），未经强度消融验�
   7 = 仅手牌、8 = 仅待提；`timeMs`/`maxPlies` 用于复现"5s/步 + 80 步封顶"的赛制。
   注意其 variant 1~4 的 baseline 是**旧公共行**，与当前表行不同；要针对当前表行做单列
   isolate，用 `VsHeadCode` 的 `[var]`（见下）。
-- `OrderProbe.exe [rule] [depth] [positions] [warmPlies] [seed]`：确定性节点/耗时对照。
+- `OrderProbe.exe [rule] [depth] [positions] [warmPlies] [seed] [lmr] [pv] [equalRow] [qstrict=1] [ttshallow=1] [ttFlagFix=0] [pvsFix=1] [smpPromptStop=0]`：
+  确定性节点/耗时对照。`qstrict`/`ttshallow` 默认 1 且对 WORK 与 `OrderProbeHead`（快照自 `3b4aeea` 起含此字段）同步赋值；
+  后三个开关只作用于 WORK（HEAD 快照无此字段），WORK 额外打印一行 `WORK extra switches: ...`（对比脚本过滤该行即可）。
   热身走子**不经过搜索与评估**（枚举全部合法命令后均匀抽取），因此新旧构建落在完全相同的
   局面上，可用来单独衡量排序/剪枝改动（不受评估改动带来的树形变化干扰）。
 - `VsHeadCode.exe ... [newTie=1] [newPv=1] [newHeadRow=0] [var=0] [newLmr=1] [midGap=0]
-  [parRoot=1] [repLead=0] [flyBehind=-1] [tieGroups=1] [qStrict=1] [ttShallow=1]`：
-  代码级对抗（候选 = 工作区引擎，HEAD = `head_engine/` 快照，2026-10 本轮起为
-  `78396b4`）。`var` = 以 HEAD 表行为基底**只改一列**的权重变体
+  [parRoot=1] [repLead=0] [flyBehind=-1] [tieGroups=1] [qStrict=1] [ttShallow=1] [ttFlagFix=0] [pvsFix=1] [smpPromptStop=0]`：
+  代码级对抗（候选 = 工作区引擎，HEAD = `head_engine/` 快照，2026-12-29 起本轮固定为
+  `3b4aeea`）。`var` = 以 HEAD 表行为基底**只改一列**的权重变体
   （1=fork180、2=fork80、3=规则3 机动10、4=被闷20、5=待提=在盘、6=fork0、7=规则3 机动16；
   见 `vs_head_engine.cpp: candidateRow()`），banner 会打印生效行。其余孔位：
   `newLmr` = LMR 全窗复验（0 = 旧"零宽复验 + PVS 重搜"）；`midGap` = 全程层近似分阈值
   （0 = 仅精确同分）；`parRoot` = 根随机层并行；`repLead` = 领先重复惩罚上限（0 = 关）；
   `flyBehind` = 飞子落后折减千分比（-1 = 关）；`tieGroups` = 全程同分层是否跨等价类抽签
   （1 = 默认）；`qStrict`/`ttShallow` = 强制提子静默语义 / 浅层 TT 排序复用
-  （默认 1 = 引擎默认值；0 = 旧行为，用于消融）。省略时一律跟随引擎默认值（2026-12-29 修正 CLI 默认值曾与引擎默认值不一致的问题）。
+  （默认 1 = 引擎默认值；0 = 旧行为，用于消融）。省略时一律跟随引擎默认值（2026-12-29 修正 `qStrict`/`ttShallow` CLI 默认值曾与引擎默认值不一致的问题）。
+  `ttFlagFix`/`pvsFix`/`smpPromptStop` 为 2026-12-30 新增的第 21/22/23 位置参数，默认值与引擎默认一致（0/1/0），只作用于候选侧。
 - `SearchRegression.exe [快速=0]`（2026-10 新增）：搜索语义白盒回归。
   ①强制提子静默节点：以独立重实现的"强制提子链极小极大"为参照（非提子叶子
   托底给引擎自身静默搜索，保证只有被测语义参与比对），要求新开关下全窗/窄窗
@@ -667,7 +707,10 @@ TT 容量曾试 4M 扩容（等时节点收益明确），未经强度消融验�
   走法，深条目行为不变；③根随机：同种子（全新实例/单线程/不限时）走法+根分表
   可复现、空盘 24 等价落点跨种子多样且全部合法并都在精确根分表内、全程层
   （`randomGapMid=0`）候选全为精确同分且先后手根视角都覆盖、跨种子根分表
-  逐位一致；④新开关全搜索烟雾（逐节点增量哈希校验 + 指令合法性）。
+  逐位一致；④新开关全搜索烟雾（逐节点增量哈希校验 + 指令合法性）；
+  ⑤（E）`ttFlagFix` 自然收紧窗口后入库 flag 一致性（断言 `ttFlagFix=false` 至少暴露 1 例误标、`true` 0 违规）；
+  ⑥（F）`pvsFix` 在 `pvSearch=false` 时与旧行为逐位等价、开启时完成深度与确定性检查；
+  ⑦（G）`smpPromptStop` 多线程收尾烟雾 + 防回归（搜索结束 `m_masterDone` 已复位；预置脏 `m_masterDone=true` 不影响 `applyExactRootScoring` 根分表与选招）。
 
 ## 5. A/B 实验方法学（教训）
 
@@ -761,7 +804,7 @@ TT 容量曾试 4M 扩容（等时节点收益明确），未经强度消融验�
 
 **已落地特性一览**（历史记录，均含实测依据，详见 §1）：
 TT 最佳走法置顶 + 双杀手 + 历史启发；分级对称规范化（OpeningCanonical 默认）；
-MoveList 上限 256（覆盖飞子）；编号规则可提三连估值盲区修复；搜索统计；
+MoveList 上限 256（2026-12 批 A 已收紧至 64）；编号规则可提三连估值盲区修复；搜索统计；
 TT 分片锁（多线程/双 AI 不互阻）；aspiration 渐进窗口；重复惩罚（根局面播种 +
 真实轨迹两盲区补齐）；静默搜索；Lazy SMP + 自动线程数；胜利临近压力分；
 **sprint4（2026-10-30）**：静默搜索强制提子不做 stand-pat（`quiescenceStrictCapture`，
